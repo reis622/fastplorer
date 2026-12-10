@@ -3,7 +3,7 @@
 //! Windows dışında yalnızca egui görünüm komutlarıyla basit karşılıklar vardır (geliştirme/deneme için).
 
 use eframe::egui;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 
 static CTX: OnceLock<egui::Context> = OnceLock::new();
@@ -40,6 +40,22 @@ pub fn take_shown() -> bool {
     SHOWN.swap(false, Ordering::SeqCst)
 }
 
+/// Explorer sağ tık menüsünden (ya da ikinci örnekten) gelen "bu yolu aç" isteği.
+static PENDING_OPEN: Mutex<Option<String>> = Mutex::new(None);
+
+/// Yol açma isteği bırak (arayüz bir sonraki karede o klasöre gider). Önce pencere gösterilmeli:
+/// gösterme arayüzü sıfırladığı için istek ondan sonra işlenir.
+pub fn request_open(path: String) {
+    if let Ok(mut g) = PENDING_OPEN.lock() {
+        *g = Some(path);
+    }
+    repaint();
+}
+
+pub fn take_open() -> Option<String> {
+    PENDING_OPEN.lock().ok().and_then(|mut g| g.take())
+}
+
 pub fn take_open_settings() -> bool {
     OPEN_SETTINGS.swap(false, Ordering::SeqCst)
 }
@@ -61,6 +77,61 @@ fn repaint() {
 }
 
 pub const WINDOW_TITLE: &str = "Fastplorer";
+
+/// Kilit durumu (arayüzden yazılır; F9/tepsi iş parçacığı okur).
+static LOCKED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_locked(on: bool) {
+    LOCKED.store(on, Ordering::SeqCst);
+}
+
+#[allow(dead_code)] // yalnızca Windows'ta (win::toggle) ve testlerde kullanılır
+pub fn is_locked() -> bool {
+    LOCKED.load(Ordering::SeqCst)
+}
+
+/// F9 / tepsi tıklaması ne yapmalı?
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum ToggleAct {
+    Hide,
+    Show,
+}
+
+/// Karar gerçek pencere durumundan verilir.
+/// * Kilitliyken: görünür pencere odakta olsun olmasın gizlenir (kilitli pencere odak kaybında
+///   gizlenmediği için "görünür ama ön planda değil" olağan bir durumdur; burada "göster"
+///   demek pencereyi yeniden başlatıp sıfırlar ve ikinci bir F9 gerektirirdi).
+/// * Kilitsizken: görünür VE ön plandaysa gizle; görünür ama ön planda değilse (ön plan kilidi
+///   odağı vermedi) öne getir.
+#[allow(dead_code)] // yalnızca Windows'ta (win::toggle) ve testlerde kullanılır
+pub fn toggle_decision(visible: bool, foreground: bool, locked: bool) -> ToggleAct {
+    if visible && (foreground || locked) { ToggleAct::Hide } else { ToggleAct::Show }
+}
+
+/// Pencerenin çalışma alanı içinde kalması için sol-üst köşeyi sıkıştır (monitör ayrılmışsa
+/// ya da pencere ekran dışında kaldıysa). Pencere alandan büyükse sol-üste hizalanır.
+#[allow(dead_code)] // yalnızca Windows'ta (win::place) ve testlerde kullanılır
+pub fn clamp_to_work(x: i32, y: i32, w: i32, h: i32, work: (i32, i32, i32, i32)) -> (i32, i32) {
+    let (l, t, r, b) = work;
+    let cx = if w >= r - l { l } else { x.clamp(l, r - w) };
+    let cy = if h >= b - t { t } else { y.clamp(t, b - h) };
+    (cx, cy)
+}
+
+/// Kilitsizken gösterimde: imlecin arama çubuğunun solundaki simgenin (büyüteç) üstüne gelmesi
+/// için pencerenin sol-üst köşesi (fiziksel piksel). İmleç ile sol-üst arasındaki mesafe
+/// `SEARCH_ICON_OFFSET` mantıksal nokta × hedef monitörün DPI ölçeği. Sonuç, imlecin bulunduğu
+/// monitörün çalışma alanına (görev çubuğu hariç) tamamen sığacak şekilde sıkıştırılır.
+#[allow(dead_code)] // yalnızca Windows'ta (win::place) ve testlerde kullanılır
+pub fn place_at_cursor(cursor: (i32, i32), w: i32, h: i32, dpi: i32, work: (i32, i32, i32, i32)) -> (i32, i32) {
+    let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
+    let ox = (SEARCH_ICON_OFFSET.0 * scale).round() as i32;
+    let oy = (SEARCH_ICON_OFFSET.1 * scale).round() as i32;
+    clamp_to_work(cursor.0 - ox, cursor.1 - oy, w, h, work)
+}
+
+/// Büyüteç / tutamaç simgesinin merkezi (nokta): panel.left()+28, SEARCH_H/2 = 28.
+pub const SEARCH_ICON_OFFSET: (f32, f32) = (26.0, 28.0);
 
 /// Ana pencere her gizlendiğinde artar (arayüz açık menüyü kapatır).
 static HIDE_EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -87,7 +158,19 @@ mod win {
     const WM_TRAY: u32 = WM_APP + 1;
     const WM_SHOW_REQ: u32 = WM_APP + 2;
     const WM_SET_HOTKEY: u32 = WM_APP + 3;
+    /// Kurulum: çalışan örneğe çıkmasını söyler (bin kopyası güncellenecek).
+    const WM_QUIT_REQ: u32 = WM_APP + 21;
     const WM_SUSPEND_HOTKEY: u32 = WM_APP + 4;
+    /// WM_COPYDATA ile gelen "yolu aç" isteğinin işareti ("FPOP").
+    const COPY_OPEN: usize = 0x4650_4F50;
+
+    /// COPYDATASTRUCT (WM_COPYDATA).
+    #[repr(C)]
+    struct CopyData {
+        dw_data: usize,
+        cb_data: u32,
+        lp_data: *const core::ffi::c_void,
+    }
     const HOTKEY_ID: i32 = 1;
     const TIMER_WATCHDOG: usize = 7;
     const TIMER_FOREGROUND: usize = 8;
@@ -95,15 +178,24 @@ mod win {
     const TIMER_RETRY: usize = 9;
     /// Ön plana alma yeniden deneme sayacı (50 ms aralıkla).
     static FG_RETRIES: AtomicI32 = AtomicI32::new(0);
-    /// Çapanın bulunduğu monitörün DPI'ı.
-    static ANCHOR_DPI: AtomicI32 = AtomicI32::new(96);
 
     static MAIN: AtomicIsize = AtomicIsize::new(0);
     static TRAY: AtomicIsize = AtomicIsize::new(0);
     static TASKBAR_CREATED: AtomicI32 = AtomicI32::new(0);
-    // Pencere çapası (fiziksel piksel): üst-orta nokta ve son boyut
-    static ANCHOR_X: AtomicI32 = AtomicI32::new(i32::MIN);
-    static ANCHOR_Y: AtomicI32 = AtomicI32::new(0);
+    // Pencere boyutu (fiziksel piksel)
+    /// Kullanıcı kilitliyken pencereyi sürükleyip bıraktıysa: son sol-üst konum (fiziksel piksel).
+    /// Oturum boyunca (yeniden başlatmaya kadar) kalır; varken gösterimde ortalama/çapa uygulanmaz.
+    static USER_POS: AtomicBool = AtomicBool::new(false);
+    static USER_X: AtomicI32 = AtomicI32::new(0);
+    static USER_Y: AtomicI32 = AtomicI32::new(0);
+    /// Şu anki yerleşim: kilitsiz gösterimde hesaplanan "imleçte" sol-üst (fiziksel piksel) ve
+    /// hedef monitörün DPI'ı. Boyut değişince (liste uzar/kısalır) sol-üst sabit kalır.
+    static CURSOR_POS: AtomicBool = AtomicBool::new(false);
+    static CURSOR_X: AtomicI32 = AtomicI32::new(0);
+    static CURSOR_Y: AtomicI32 = AtomicI32::new(0);
+    static CURSOR_DPI: AtomicI32 = AtomicI32::new(96);
+    /// Sürükleme başladı, bırakılınca konum kaydedilecek.
+    static DRAGGING: AtomicBool = AtomicBool::new(false);
     static W: AtomicI32 = AtomicI32::new(0);
     static H: AtomicI32 = AtomicI32::new(0);
 
@@ -113,7 +205,7 @@ mod win {
 
     /// Tek örnek: zaten çalışıyorsa (gerekirse) ona "göster" der ve false döner. Asla hata göstermez.
     /// `wait`: yeniden başlatma denemesi — önceki örnek kapanırken muteksi bırakması beklenir.
-    pub fn single_instance(signal: bool, wait: bool) -> bool {
+    pub fn single_instance(signal: bool, wait: bool, open: Option<&str>) -> bool {
         unsafe {
             let name = wide("Local\\Fastplorer-single-instance");
             let mut h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
@@ -146,7 +238,18 @@ mod win {
                             if pid != 0 {
                                 AllowSetForegroundWindow(pid);
                             }
-                            PostMessageW(w, WM_SHOW_REQ, 0, 0);
+                            match open {
+                                // yol: WM_COPYDATA (eşzamanlı; ilk örnek gösterir ve o klasöre gider)
+                                Some(p) => {
+                                    let data: Vec<u16> = p.encode_utf16().collect();
+                                    let cds = CopyData { dw_data: COPY_OPEN, cb_data: (data.len() * 2) as u32, lp_data: data.as_ptr() as *const _ };
+                                    let mut res: usize = 0;
+                                    SendMessageTimeoutW(w, WM_COPYDATA, 0, &cds as *const CopyData as LPARAM, SMTO_ABORTIFHUNG, 5000, &mut res);
+                                }
+                                None => {
+                                    PostMessageW(w, WM_SHOW_REQ, 0, 0);
+                                }
+                            }
                             break;
                         }
                         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -215,49 +318,158 @@ mod win {
         !h.is_null() && unsafe { IsWindowVisible(h) != 0 }
     }
 
-    /// Her gösterişte: fare imlecinin bulunduğu monitörün çalışma alanında ortala.
-    fn compute_anchor() {
+    /// Her (kilitsiz, gizliyken) gösterişte: imleci oku, imlecin monitörünün çalışma alanı ve DPI'ı
+    /// ile "imleçte" sol-üst konumu hesapla.
+    fn compute_cursor_pos() {
         unsafe {
             let mut pt = POINT { x: 0, y: 0 };
             GetCursorPos(&mut pt);
             let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
             let mut mi: MONITORINFO = std::mem::zeroed();
             mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            let work = if GetMonitorInfoW(mon, &mut mi) != 0 {
+                let r = mi.rcWork;
+                (r.left, r.top, r.right, r.bottom)
+            } else {
+                (0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
+            };
+            let (mut dx, mut dy) = (96u32, 96u32);
+            let dpi = if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) == 0 && dx > 0 { dx as i32 } else { 96 };
+            // pencere boyutu: şu anki pencere DPI'ından hedef monitör DPI'ına ölçekle
+            let h = main_hwnd();
+            let (mut w, mut hh) = (W.load(Ordering::SeqCst), H.load(Ordering::SeqCst));
+            let wdpi = if h.is_null() { 0 } else { GetDpiForWindow(h) as i32 };
+            if wdpi > 0 && wdpi != dpi {
+                w = w * dpi / wdpi;
+                hh = hh * dpi / wdpi;
+            }
+            let (x, y) = place_at_cursor((pt.x, pt.y), w, hh, dpi, work);
+            CURSOR_X.store(x, Ordering::SeqCst);
+            CURSOR_Y.store(y, Ordering::SeqCst);
+            CURSOR_DPI.store(dpi, Ordering::SeqCst);
+            CURSOR_POS.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Çalışma alanı (sol, üst, sağ, alt): verilen dikdörtgene en yakın monitörün.
+    fn work_area_near(rc: &RECT) -> Option<(i32, i32, i32, i32)> {
+        unsafe {
+            let mon = MonitorFromRect(rc, MONITOR_DEFAULTTONEAREST);
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
             if GetMonitorInfoW(mon, &mut mi) != 0 {
                 let r = mi.rcWork;
-                ANCHOR_X.store((r.left + r.right) / 2, Ordering::SeqCst);
-                ANCHOR_Y.store(r.top + (r.bottom - r.top) * 18 / 100, Ordering::SeqCst);
-            }
-            let (mut dx, mut dy) = (96u32, 96u32);
-            if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) == 0 && dx > 0 {
-                ANCHOR_DPI.store(dx as i32, Ordering::SeqCst);
+                Some((r.left, r.top, r.right, r.bottom))
             } else {
-                ANCHOR_DPI.store(96, Ordering::SeqCst);
+                None
             }
         }
     }
 
-    /// Konumla. Başka iş parçacığından çağrıldığında SWP_ASYNCWINDOWPOS ile asla bloklanmaz.
-    fn place(h: HWND, flags: u32) {
-        if ANCHOR_X.load(Ordering::SeqCst) == i32::MIN {
-            compute_anchor();
+    static DRAG_X0: AtomicI32 = AtomicI32::new(0);
+    static DRAG_Y0: AtomicI32 = AtomicI32::new(0);
+
+    /// (sol, üst, sağ, alt) fiziksel piksel
+    fn window_rect(h: HWND) -> Option<(i32, i32, i32, i32)> {
+        if h.is_null() {
+            return None;
         }
+        unsafe {
+            let mut rc: RECT = std::mem::zeroed();
+            (GetWindowRect(h, &mut rc) != 0).then_some((rc.left, rc.top, rc.right, rc.bottom))
+        }
+    }
+
+    fn window_pos() -> Option<(i32, i32)> {
+        let h = main_hwnd();
+        if h.is_null() {
+            return None;
+        }
+        unsafe {
+            let mut rc: RECT = std::mem::zeroed();
+            (GetWindowRect(h, &mut rc) != 0).then_some((rc.left, rc.top))
+        }
+    }
+
+    /// Sürükleme başlıyor: başlangıç konumunu not al (yalnızca gerçekten taşınırsa kaydedilir).
+    pub fn begin_drag() {
+        if let Some((x, y)) = window_pos() {
+            DRAG_X0.store(x, Ordering::SeqCst);
+            DRAG_Y0.store(y, Ordering::SeqCst);
+            DRAGGING.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Sürüklemeden sonra pencere başlangıç konumundan ayrıldıysa konumu kullanıcı konumu yap.
+    /// Her karede çağrılır (ucuz); `hide()` de son kez çağırır.
+    pub fn track_drag() {
+        if !DRAGGING.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some((x, y)) = window_pos()
+            && (x != DRAG_X0.load(Ordering::SeqCst) || y != DRAG_Y0.load(Ordering::SeqCst))
+        {
+            USER_X.store(x, Ordering::SeqCst);
+            USER_Y.store(y, Ordering::SeqCst);
+            USER_POS.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub fn stop_drag_tracking() {
+        track_drag();
+        DRAGGING.store(false, Ordering::SeqCst);
+    }
+
+    /// Konumla: kilitli ve sürüklenmişse kullanıcının bıraktığı yer; değilse kilitsiz gösterimde
+    /// hesaplanan "imleçte" sol-üst. `anchor_new_size`: boyut değişti (yeniden boyutlama); kilitliyken
+    /// sürüklenmemiş pencere şu anki yerinde kalır (eski davranış: üst-orta çapa sabitti, sol-üst
+    /// pencere büyüdükçe kayardı; artık sol-üst sabit). Başka iş parçacığından çağrıldığında
+    /// SWP_ASYNCWINDOWPOS ile asla bloklanmaz.
+    fn place(h: HWND, flags: u32, anchor_new_size: bool) {
+        let locked = is_locked();
+        let user = locked && USER_POS.load(Ordering::SeqCst);
         let (mut w, mut hh) = (W.load(Ordering::SeqCst), H.load(Ordering::SeqCst));
-        // Boyut pencerenin şu anki DPI'ına göre hesaplandı; hedef monitörün DPI'ı farklıysa ölçekle
-        // (DPI değişince arayüz yeni boyutla yeniden konumlar).
-        let wdpi = unsafe { GetDpiForWindow(h) } as i32;
-        let mdpi = ANCHOR_DPI.load(Ordering::SeqCst);
-        if wdpi > 0 && mdpi > 0 && wdpi != mdpi {
-            w = w * mdpi / wdpi;
-            hh = hh * mdpi / wdpi;
-        }
-        let x = ANCHOR_X.load(Ordering::SeqCst) - w / 2;
-        let y = ANCHOR_Y.load(Ordering::SeqCst);
+        let cur = window_rect(h);
+        let visible = unsafe { IsWindowVisible(h) } != 0;
+
+        let target: Option<(i32, i32)> = if user {
+            // pencere görünürse (örn. boyut değişimi) şu anki konumu koru, gizliyse kaydedileni kullan
+            Some(if visible { cur.map(|r| (r.0, r.1)).unwrap_or((USER_X.load(Ordering::SeqCst), USER_Y.load(Ordering::SeqCst))) } else { (USER_X.load(Ordering::SeqCst), USER_Y.load(Ordering::SeqCst)) })
+        } else if anchor_new_size {
+            // boyut değişimi: pencere bulunduğu yerde kalır (yalnızca ekran içine sıkıştırılır)
+            cur.map(|r| (r.0, r.1))
+        } else if locked {
+            // kilitli gösterim, sürüklenmemiş: en son bulunduğu yer (kilitsizken imleçte açıldığı yer)
+            cur.map(|r| (r.0, r.1))
+        } else if CURSOR_POS.load(Ordering::SeqCst) {
+            // Boyut pencerenin şu anki DPI'ına göre hesaplandı; hedef monitörün DPI'ı farklıysa ölçekle
+            let wdpi = unsafe { GetDpiForWindow(h) } as i32;
+            let mdpi = CURSOR_DPI.load(Ordering::SeqCst);
+            if wdpi > 0 && mdpi > 0 && wdpi != mdpi {
+                w = w * mdpi / wdpi;
+                hh = hh * mdpi / wdpi;
+            }
+            Some((CURSOR_X.load(Ordering::SeqCst), CURSOR_Y.load(Ordering::SeqCst)))
+        } else {
+            None // hiç gösterilmedi: konumu değiştirme
+        };
+        let (x, y) = match target {
+            Some((tx, ty)) => {
+                // ekran dışında / ayrılmış monitörde / görev çubuğunun altında kalmasın
+                let probe = RECT { left: tx, top: ty, right: tx + w.max(1), bottom: ty + hh.max(1) };
+                match work_area_near(&probe) {
+                    Some(work) if w > 0 && hh > 0 => clamp_to_work(tx, ty, w, hh, work),
+                    _ => (tx, ty),
+                }
+            }
+            None => (0, 0),
+        };
+        let no_move = if target.is_none() { SWP_NOMOVE } else { 0 };
         unsafe {
             let own = GetWindowThreadProcessId(h, std::ptr::null_mut()) == GetCurrentThreadId();
             let flags = if own { flags } else { flags | SWP_ASYNCWINDOWPOS };
             if w > 0 && hh > 0 {
-                SetWindowPos(h, HWND_TOPMOST, x, y, w, hh, flags);
+                SetWindowPos(h, HWND_TOPMOST, x, y, w, hh, flags | no_move);
             } else {
                 SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, flags | SWP_NOSIZE | SWP_NOMOVE);
             }
@@ -300,10 +512,27 @@ mod win {
         if h.is_null() {
             return;
         }
+        // zaten görünür pencereyi (örn. tepsiden "Göster"; kilitsizken odaksız görünür pencereye F9)
+        // sıfırlama/yeniden konumlama: yalnızca öne getir. İmlece yalnızca gizliyken açılışta gidilir.
+        if is_visible() {
+            WANT_VISIBLE.store(true, Ordering::SeqCst);
+            // program görünür başladıysa (ilk kare) henüz hiç yerleşmedi: ilk kez imlece yerleştir
+            if !is_locked() && !CURSOR_POS.load(Ordering::SeqCst) {
+                compute_cursor_pos();
+                place(h, SWP_SHOWWINDOW, false);
+            }
+            foreground(h);
+            repaint();
+            return;
+        }
         WANT_VISIBLE.store(true, Ordering::SeqCst);
         LAST_SHOW_MS.store(now_ms(), Ordering::SeqCst);
-        compute_anchor();
-        place(h, SWP_SHOWWINDOW);
+        // kilitsiz: imlecin bulunduğu yerde aç. Kilitli: kullanıcının bıraktığı yer ya da
+        // (sürüklenmediyse) en son gösterildiği yer.
+        if !is_locked() {
+            compute_cursor_pos();
+        }
+        place(h, SWP_SHOWWINDOW, false);
         unsafe {
             // eşzamansız: arayüz iş parçacığı meşgulse bile kısayol iş parçacığı bloklanmaz
             ShowWindowAsync(h, SW_SHOW);
@@ -330,6 +559,8 @@ mod win {
     }
 
     pub fn hide() {
+        // kilitliyken sürüklenmiş pencere gizlenmeden önce konumunu kaydet
+        stop_drag_tracking();
         WANT_VISIBLE.store(false, Ordering::SeqCst);
         SHOW_AT.store(0, Ordering::SeqCst);
         FG_RETRIES.store(0, Ordering::SeqCst);
@@ -342,16 +573,15 @@ mod win {
         }
     }
 
-    /// Gerçek durumdan karar ver: görünür VE ön plandaysa gizle, aksi halde göster + odakla.
+    /// Gerçek durumdan karar ver (bkz. `toggle_decision`).
     pub fn toggle() {
         let h = main_hwnd();
         if h.is_null() {
             return;
         }
-        if is_visible() && unsafe { GetForegroundWindow() } == h {
-            hide();
-        } else {
-            show();
+        match toggle_decision(is_visible(), unsafe { GetForegroundWindow() } == h, is_locked()) {
+            ToggleAct::Hide => hide(),
+            ToggleAct::Show => show(),
         }
     }
 
@@ -401,7 +631,7 @@ mod win {
         }
         let hw = main_hwnd();
         if !hw.is_null() {
-            place(hw, SWP_NOACTIVATE);
+            place(hw, SWP_NOACTIVATE, true);
         }
     }
 
@@ -543,9 +773,28 @@ mod win {
                     foreground_retry(h);
                     0
                 }
+                WM_QUIT_REQ => {
+                    crate::startup::log("kurulum: çıkış isteği alındı, çıkılıyor");
+                    remove_tray(h);
+                    std::process::exit(0);
+                }
                 WM_SHOW_REQ => {
                     show();
                     0
+                }
+                WM_COPYDATA => {
+                    let cds = lp as *const CopyData;
+                    if cds.is_null() || (*cds).dw_data != COPY_OPEN || (*cds).lp_data.is_null() || (*cds).cb_data > 64 * 1024 {
+                        return 0;
+                    }
+                    let n = (*cds).cb_data as usize / 2;
+                    let p = String::from_utf16_lossy(std::slice::from_raw_parts((*cds).lp_data as *const u16, n));
+                    // önce göster (arayüzü sıfırlar), sonra yolu aç
+                    show();
+                    if let Some(p) = crate::startup::clean_open_path(&p) {
+                        super::request_open(p);
+                    }
+                    1
                 }
                 WM_SET_HOTKEY => {
                     // yeni kısayolu dene; olmazsa eskisine dön
@@ -728,8 +977,8 @@ mod win {
 
     /// Run değeri: tırnak içinde tam exe yolu + --hidden.
     pub fn run_value() -> Option<String> {
-        let exe = std::env::current_exe().ok()?;
-        Some(super::autostart_command(&exe.to_string_lossy()))
+        let exe = crate::install::registry_exe_path()?;
+        Some(super::autostart_command(&exe))
     }
 
     fn read_value(key: &str, name: &str) -> Option<Vec<u8>> {
@@ -796,6 +1045,82 @@ mod win {
                 crate::startup::log("başlangıç kaydı kaldırıldı");
                 e == 0 || e == ERROR_FILE_NOT_FOUND
             }
+        }
+    }
+
+    /// Explorer sağ tık menüsü: HKCU\\Software\\Classes altındaki "Fastplorer" anahtarlarını yaz ya da sil.
+    pub fn set_explorer_menu(on: bool) -> bool {
+        use windows_sys::Win32::System::Registry::*;
+        let exe = match crate::install::registry_exe_path() {
+            Some(e) => e,
+            None => return false,
+        };
+        let set_sz = |key: &str, name: Option<&str>, val: &str| -> bool {
+            unsafe {
+                let k = wide(key);
+                let mut hk: HKEY = std::ptr::null_mut();
+                if RegCreateKeyExW(HKEY_CURRENT_USER, k.as_ptr(), 0, std::ptr::null(), 0, KEY_SET_VALUE, std::ptr::null(), &mut hk, std::ptr::null_mut()) != 0 {
+                    return false;
+                }
+                let n = name.map(wide);
+                let v = wide(val);
+                let ok = RegSetValueExW(hk, n.as_ref().map_or(std::ptr::null(), |n| n.as_ptr()), 0, REG_SZ, v.as_ptr() as *const u8, (v.len() * 2) as u32) == 0;
+                RegCloseKey(hk);
+                ok
+            }
+        };
+        let mut ok = true;
+        for e in super::explorer_menu_entries(&exe) {
+            if on {
+                ok &= set_sz(&e.key, None, &e.label);
+                ok &= set_sz(&e.key, Some("Icon"), &e.icon);
+                ok &= set_sz(&format!("{}\\command", e.key), None, &e.command);
+            } else {
+                let k = wide(&e.key);
+                let r = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, k.as_ptr()) };
+                ok &= r == 0 || r == ERROR_FILE_NOT_FOUND;
+            }
+        }
+        crate::startup::log(if on { "Explorer sağ tık menüsü eklendi" } else { "Explorer sağ tık menüsü kaldırıldı" });
+        ok
+    }
+
+    fn reg_read_sz(key: &str, name: Option<&str>) -> Option<String> {
+        use windows_sys::Win32::System::Registry::*;
+        unsafe {
+            let (k, n) = (wide(key), name.map(wide));
+            let np = n.as_ref().map_or(std::ptr::null(), |n| n.as_ptr());
+            let mut size: u32 = 0;
+            if RegGetValueW(HKEY_CURRENT_USER, k.as_ptr(), np, RRF_RT_REG_SZ, std::ptr::null_mut(), std::ptr::null_mut(), &mut size) != 0 || size == 0 {
+                return None;
+            }
+            let mut buf = vec![0u8; size as usize];
+            if RegGetValueW(HKEY_CURRENT_USER, k.as_ptr(), np, RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr() as *mut _, &mut size) != 0 {
+                return None;
+            }
+            buf.truncate(size as usize);
+            Some(utf16_bytes_to_string(&buf))
+        }
+    }
+
+    pub struct WinMenuRegistry;
+
+    impl super::MenuRegistry for WinMenuRegistry {
+        fn read(&self) -> Vec<super::RegisteredMenu> {
+            super::MENU_TARGETS
+                .iter()
+                .map(|(cls, _)| {
+                    let key = format!("Software\\Classes\\{cls}\\shell\\Fastplorer");
+                    super::RegisteredMenu {
+                        command: reg_read_sz(&format!("{key}\\command"), None),
+                        icon: reg_read_sz(&key, Some("Icon")),
+                    }
+                })
+                .collect()
+        }
+        fn write_all(&self, _exe: &str) -> bool {
+            // bugünkü yazma yolu (etiket, Icon, command) aynen kullanılır
+            set_explorer_menu(true)
         }
     }
 
@@ -901,16 +1226,223 @@ pub fn shutdown() {
 
 /// `signal`: zaten çalışan örneğe "göster" denilsin mi (--hidden ile açılışta hayır).
 /// `wait`: yeniden başlatma denemesi; önceki örneğin kapanması beklenir.
-pub fn single_instance(signal: bool, wait: bool) -> bool {
+/// `open`: çalışan örneğe iletilecek yol (Explorer sağ tık menüsü, "--open").
+pub fn single_instance(signal: bool, wait: bool, open: Option<&str>) -> bool {
     #[cfg(windows)]
     {
-        win::single_instance(signal, wait)
+        win::single_instance(signal, wait, open)
     }
     #[cfg(not(windows))]
     {
-        let _ = (signal, wait);
+        let _ = (signal, wait, open);
         true
     }
+}
+
+/// Explorer sağ tık menüsü kaydı (HKCU\\Software\\Classes altında).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuEntry {
+    /// HKCU'ya göre anahtar yolu (ör. Software\\Classes\\Directory\\shell\\Fastplorer).
+    pub key: String,
+    pub label: String,
+    pub icon: String,
+    /// "command" alt anahtarının varsayılan değeri.
+    pub command: String,
+}
+
+/// Menünün ekleneceği yerler ve yol yer tutucusu: klasör, klasör arka planı, sürücü ("%V"),
+/// dosya ("%1"; Fastplorer dosyanın klasörünü açar, dosyayı seçer).
+pub const MENU_TARGETS: [(&str, &str); 4] = [("Directory", "%V"), ("Directory\\Background", "%V"), ("Drive", "%V"), ("*", "%1")];
+
+/// Sağ tık menüsünün komut satırı: tırnaklı exe + --open + tırnaklı yol.
+pub fn explorer_menu_command(exe: &str, placeholder: &str) -> String {
+    format!("\"{}\" --open \"{}\"", exe.trim_matches('"'), placeholder)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn explorer_menu_entries(exe: &str) -> Vec<MenuEntry> {
+    let exe = exe.trim_matches('"');
+    MENU_TARGETS
+        .iter()
+        .map(|(cls, ph)| MenuEntry {
+            key: format!("Software\\Classes\\{cls}\\shell\\Fastplorer"),
+            label: t!("Fastplorer ile aç", "Open in Fastplorer").to_string(),
+            icon: format!("{exe},0"),
+            command: explorer_menu_command(exe, ph),
+        })
+        .collect()
+}
+
+/// Kayıtlı bir menü girdisinin okunan değerleri.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct RegisteredMenu {
+    pub command: Option<String>,
+    pub icon: Option<String>,
+}
+
+/// Kayıt defteri erişimi (testlerde bellekteki sahte kayıt defteri).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub trait MenuRegistry {
+    /// 4 hedefin (klasör, arka plan, sürücü, dosya) komut ve simge değerleri; sıra `MENU_TARGETS`.
+    fn read(&self) -> Vec<RegisteredMenu>;
+    /// Tüm girdileri bu exe için yaz (bugünkü biçim).
+    fn write_all(&self, exe: &str) -> bool;
+}
+
+/// Yol karşılaştırma anahtarı: `\\?\` öneki atılır, `/` → `\`, sondaki `\` atılır, küçük harf
+/// (Windows yolları büyük/küçük harfe duyarsız).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn norm_path(p: &str) -> String {
+    let p = p.trim().trim_matches('"');
+    let p = p.strip_prefix(r"\\?\").unwrap_or(p);
+    let p = p.replace('/', "\\");
+    p.trim_end_matches('\\').to_lowercase()
+}
+
+/// `"C:\a\b.exe" --open "%V"` → `C:\a\b.exe`; `C:\a\b.exe,0` → `C:\a\b.exe`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn exe_from_command(cmd: &str) -> Option<String> {
+    let c = cmd.trim();
+    if let Some(rest) = c.strip_prefix('"') {
+        let end = rest.find('"')?;
+        Some(rest[..end].to_string())
+    } else {
+        c.split_whitespace().next().map(|s| s.to_string())
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn exe_from_icon(icon: &str) -> Option<String> {
+    let i = icon.trim().trim_matches('"');
+    let i = match i.rfind(',') {
+        Some(k) if i[k + 1..].trim().parse::<i32>().is_ok() => &i[..k],
+        _ => i,
+    };
+    (!i.is_empty()).then(|| i.trim_matches('"').to_string())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum HealDecision {
+    /// Ayar kapalı: hiçbir şey yapılmaz.
+    SettingOff,
+    /// Kayıtlar güncel: yazma yok.
+    UpToDate,
+    /// En az bir girdi eksik (anahtar silinmiş).
+    KeysMissing,
+    /// Kayıtlı exe yolu şu anki exe'den farklı.
+    PathDiffers,
+    /// Kayıtlı exe diskte yok.
+    ExeMissing,
+}
+
+impl HealDecision {
+    pub fn needs_write(self) -> bool {
+        matches!(self, HealDecision::KeysMissing | HealDecision::PathDiffers | HealDecision::ExeMissing)
+    }
+}
+
+/// Karar: ayar açıksa kayıtlı komut/simge yolları şu anki exe ile karşılaştırılır.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn heal_decision(setting_on: bool, current_exe: &str, registered: &[RegisteredMenu], exists: &dyn Fn(&str) -> bool) -> HealDecision {
+    if !setting_on {
+        return HealDecision::SettingOff;
+    }
+    let cur = norm_path(current_exe);
+    let expected = MENU_TARGETS.len();
+    let mut missing = registered.len() < expected;
+    let mut differs = false;
+    let mut gone = false;
+    for i in 0..expected {
+        let Some(r) = registered.get(i) else { break };
+        match (&r.command, &r.icon) {
+            (Some(cmd), Some(icon)) => {
+                let cexe = exe_from_command(cmd);
+                let iexe = exe_from_icon(icon);
+                for p in [&cexe, &iexe] {
+                    match p {
+                        Some(p) if norm_path(p) == cur => {}
+                        Some(p) => {
+                            differs = true;
+                            if !exists(p) {
+                                gone = true;
+                            }
+                        }
+                        None => missing = true,
+                    }
+                }
+            }
+            _ => missing = true,
+        }
+    }
+    if gone {
+        HealDecision::ExeMissing
+    } else if missing {
+        HealDecision::KeysMissing
+    } else if differs {
+        HealDecision::PathDiffers
+    } else {
+        HealDecision::UpToDate
+    }
+}
+
+/// Kendi kendini onarma: gerekiyorsa tüm girdileri şu anki exe'ye yazar. Yazıldıysa `true`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn heal_explorer_menu(setting_on: bool, current_exe: &str, reg: &dyn MenuRegistry, exists: &dyn Fn(&str) -> bool) -> (HealDecision, bool) {
+    let d = heal_decision(setting_on, current_exe, &reg.read(), exists);
+    let wrote = d.needs_write() && reg.write_all(current_exe);
+    (d, wrote)
+}
+
+/// Şu anki exe'nin yolu (kanonik, `\\?\` öneki olmadan).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn current_exe_path() -> Option<String> {
+    let p = std::env::current_exe().ok()?;
+    let p = std::fs::canonicalize(&p).unwrap_or(p);
+    let s = p.to_string_lossy().to_string();
+    Some(s.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(s))
+}
+
+/// Explorer sağ tık menüsünü ekle/kaldır (yalnızca bu kullanıcı; yönetici gerekmez).
+pub fn set_explorer_menu(on: bool) -> bool {
+    #[cfg(windows)]
+    {
+        win::set_explorer_menu(on)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = on;
+        true
+    }
+}
+
+/// Açılışta arka planda: ayar açıksa Explorer sağ tık menüsü kayıtlarını şu anki exe'ye göre
+/// denetle ve gerekirse (yol değişmiş, exe yok, anahtar silinmiş) yeniden yaz. Sonuç
+/// `take_menu_healed` ile okunur.
+pub fn heal_explorer_menu_background(setting_on: bool) {
+    if !setting_on {
+        return;
+    }
+    std::thread::spawn(move || {
+        #[cfg(windows)]
+        {
+            let Some(exe) = crate::install::registry_exe_path() else { return };
+            let exists = |p: &str| std::path::Path::new(p).is_file();
+            let (d, wrote) = heal_explorer_menu(true, &exe, &win::WinMenuRegistry, &exists);
+            if wrote {
+                crate::startup::log(format!("Explorer sağ tık menüsü bu exe'ye güncellendi ({d:?}): {exe}"));
+                MENU_HEALED.store(true, Ordering::SeqCst);
+                repaint();
+            }
+        }
+    });
+}
+
+static MENU_HEALED: AtomicBool = AtomicBool::new(false);
+
+pub fn take_menu_healed() -> bool {
+    MENU_HEALED.swap(false, Ordering::SeqCst)
 }
 
 pub fn hide(ctx: &egui::Context) {
@@ -927,6 +1459,27 @@ pub fn hide(ctx: &egui::Context) {
             ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Minimized(true));
         }
     }
+}
+
+/// Kilitliyken simgeden tutup pencereyi taşı (yerel sürükleme: Windows'ta WM_NCLBUTTONDOWN/HTCAPTION).
+pub fn start_drag(ctx: &egui::Context) {
+    #[cfg(windows)]
+    win::begin_drag();
+    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::StartDrag);
+}
+
+/// Her karede: sürüklenen pencerenin konumunu hatırla (Windows). Kilit açılınca izleme biter.
+pub fn sync_drag(locked: bool) {
+    #[cfg(windows)]
+    {
+        if locked {
+            win::track_drag();
+        } else {
+            win::stop_drag_tracking();
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = locked;
 }
 
 /// Odak kaybında gizle (Windows'ta gerçek ön plan durumu doğrulanır).
@@ -1144,9 +1697,302 @@ pub fn open_recycle_bin_in_explorer() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// F9 hatası: kilitli pencere odak kaybedince "görünür ama ön planda değil" olur; eskiden bu
+    /// durumda F9 pencereyi gizlemek yerine yeniden "gösteriyordu" (sıfırlama + ikinci F9).
+    #[test]
+    fn f9_hides_a_visible_locked_window_even_when_unfocused() {
+        use ToggleAct::*;
+        // kilitli
+        assert_eq!(toggle_decision(true, true, true), Hide);
+        assert_eq!(toggle_decision(true, false, true), Hide, "kilitli + odaksız + görünür: ilk F9 gizler");
+        assert_eq!(toggle_decision(false, false, true), Show);
+        // kilitsiz davranış aynen
+        assert_eq!(toggle_decision(true, true, false), Hide);
+        assert_eq!(toggle_decision(true, false, false), Show, "kilitsiz: görünür ama ön planda değilse öne getir");
+        assert_eq!(toggle_decision(false, false, false), Show);
+        assert_eq!(toggle_decision(false, true, false), Show);
+    }
+
+    #[test]
+    fn lock_flag_roundtrip() {
+        // süreç başlarken kilit kapalı (kalıcı değil)
+        assert!(!is_locked(), "başlangıçta kilit kapalı");
+        set_locked(true);
+        assert!(is_locked());
+        set_locked(false);
+        assert!(!is_locked());
+    }
+
+    #[test]
+    fn dragged_position_is_kept_on_screen() {
+        let work = (0, 0, 1920, 1040);
+        assert_eq!(clamp_to_work(300, 200, 700, 400, work), (300, 200), "ekran içinde: dokunma");
+        assert_eq!(clamp_to_work(-500, -50, 700, 400, work), (0, 0), "sol/üst taşma");
+        assert_eq!(clamp_to_work(1800, 900, 700, 400, work), (1220, 640), "sağ/alt taşma");
+        // ikinci monitör solda (negatif koordinat)
+        let left = (-1920, 0, 0, 1080);
+        assert_eq!(clamp_to_work(-1000, 100, 700, 400, left), (-1000, 100));
+        assert_eq!(clamp_to_work(-300, 100, 700, 400, left), (-700, 100));
+        // pencere alandan büyükse sol-üste hizalanır
+        assert_eq!(clamp_to_work(50, 50, 3000, 2000, work), (0, 0));
+    }
+
+    #[test]
+    fn unlocked_show_puts_the_search_icon_under_the_cursor() {
+        let work = (0, 0, 1920, 1040);
+        // imleç (800, 400), %100: sol-üst = imleç - (26, 28)
+        assert_eq!(place_at_cursor((800, 400), 700, 400, 96, work), (774, 372));
+        // %150: ofset 1,5 kat (fiziksel piksel)
+        assert_eq!(place_at_cursor((800, 400), 1050, 600, 144, work), (761, 358));
+        // %200
+        assert_eq!(place_at_cursor((800, 400), 1000, 600, 192, work), (748, 344));
+        // dpi bilinmiyorsa %100 varsayılır
+        assert_eq!(place_at_cursor((800, 400), 700, 400, 0, work), (774, 372));
+    }
+
+    #[test]
+    fn cursor_placement_stays_inside_the_work_area() {
+        let work = (0, 0, 1920, 1040); // görev çubuğu altta
+        // sağ alt köşeye yakın imleç: pencere içeri alınır
+        assert_eq!(place_at_cursor((1900, 1030), 700, 400, 96, work), (1220, 640));
+        // sol üst köşe: imleç simgenin solunda/üstünde kalır ama pencere taşmaz
+        assert_eq!(place_at_cursor((3, 2), 700, 400, 96, work), (0, 0));
+        // soldaki ikinci monitör (negatif koordinatlar), sağda görev çubuğu yok
+        let left = (-2560, 0, -640, 1400);
+        assert_eq!(place_at_cursor((-1500, 300), 700, 400, 96, left), (-1526, 272));
+        assert_eq!(place_at_cursor((-700, 1300), 700, 400, 96, left), (-1340, 1000));
+        // üstte görev çubuğu olan monitör
+        let top_bar = (0, 48, 1920, 1080);
+        assert_eq!(place_at_cursor((100, 50), 700, 400, 96, top_bar), (74, 48));
+        // pencere çalışma alanından büyükse sol-üste
+        assert_eq!(place_at_cursor((100, 100), 3000, 2000, 96, work), (0, 0));
+    }
+
+    #[test]
+    fn explorer_menu_registry() {
+        let exe = "C:\\Program Files\\Fastplorer\\Fastplorer.exe";
+        assert_eq!(explorer_menu_command(exe, "%V"), "\"C:\\Program Files\\Fastplorer\\Fastplorer.exe\" --open \"%V\"");
+        assert_eq!(explorer_menu_command("\"C:\\a.exe\"", "%1"), "\"C:\\a.exe\" --open \"%1\"");
+        let e = explorer_menu_entries(exe);
+        let keys: Vec<&str> = e.iter().map(|x| x.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "Software\\Classes\\Directory\\shell\\Fastplorer",
+                "Software\\Classes\\Directory\\Background\\shell\\Fastplorer",
+                "Software\\Classes\\Drive\\shell\\Fastplorer",
+                "Software\\Classes\\*\\shell\\Fastplorer",
+            ]
+        );
+        // yalnızca kullanıcı anahtarları (HKCU'ya göre), hepsi "Fastplorer" adlı kendi anahtarımız
+        assert!(e.iter().all(|x| x.key.starts_with("Software\\Classes\\") && x.key.ends_with("\\shell\\Fastplorer")));
+        assert!(e[..3].iter().all(|x| x.command.ends_with("--open \"%V\"")));
+        assert!(e[3].command.ends_with("--open \"%1\""));
+        assert!(e.iter().all(|x| x.icon == format!("{exe},0") && x.command.starts_with(&format!("\"{exe}\""))));
+        assert!(e.iter().all(|x| x.label == t!("Fastplorer ile aç", "Open in Fastplorer")));
+        // komut satırı Explorer'dan gelince "--open" argümanı doğru ayrışır
+        let args: Vec<String> = ["x.exe", "--open", "D:\\Proje Klasörü"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(crate::startup::open_arg(&args).as_deref(), Some("D:\\Proje Klasörü"));
+    }
+
     #[test]
     fn autostart_value_is_quoted() {
         assert_eq!(autostart_command("C:\\Users\\Ali Veli\\Downloads\\Fastplorer.exe"), "\"C:\\Users\\Ali Veli\\Downloads\\Fastplorer.exe\" --hidden");
         assert_eq!(autostart_command("\"C:\\a.exe\""), "\"C:\\a.exe\" --hidden");
     }
+}
+
+#[cfg(test)]
+mod heal_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    struct Fake {
+        entries: RefCell<Vec<RegisteredMenu>>,
+        writes: RefCell<usize>,
+    }
+    impl Fake {
+        fn with(exe: Option<&str>) -> Fake {
+            let entries = explorer_menu_entries(exe.unwrap_or("x"))
+                .iter()
+                .map(|e| {
+                    if exe.is_some() {
+                        RegisteredMenu { command: Some(e.command.clone()), icon: Some(e.icon.clone()) }
+                    } else {
+                        RegisteredMenu::default()
+                    }
+                })
+                .collect();
+            Fake { entries: RefCell::new(entries), writes: RefCell::new(0) }
+        }
+    }
+    impl MenuRegistry for Fake {
+        fn read(&self) -> Vec<RegisteredMenu> {
+            self.entries.borrow().clone()
+        }
+        fn write_all(&self, exe: &str) -> bool {
+            *self.writes.borrow_mut() += 1;
+            *self.entries.borrow_mut() = explorer_menu_entries(exe)
+                .iter()
+                .map(|e| RegisteredMenu { command: Some(e.command.clone()), icon: Some(e.icon.clone()) })
+                .collect();
+            true
+        }
+    }
+
+    const CUR: &str = r"C:\Users\PC\Desktop\RANDOM\Fastplorer-0.10.9.exe";
+    const OLD: &str = r"C:\Users\PC\Desktop\Fastplorer-0.10.7.exe";
+
+    #[test]
+    fn path_equal_writes_nothing() {
+        let f = Fake::with(Some(CUR));
+        let (d, w) = heal_explorer_menu(true, CUR, &f, &|_| true);
+        assert_eq!((d, w), (HealDecision::UpToDate, false));
+        assert_eq!(*f.writes.borrow(), 0);
+        // büyük/küçük harf ve / farkı önemsiz
+        let (d, _) = heal_explorer_menu(true, r"c:/users/pc/desktop/random/FASTPLORER-0.10.9.EXE", &f, &|_| true);
+        assert_eq!(d, HealDecision::UpToDate);
+    }
+
+    #[test]
+    fn path_differs_rewrites_all_once() {
+        let f = Fake::with(Some(r"C:\Users\PC\Desktop\RANDOM\Fastplorer-0.10.8.exe"));
+        let (d, w) = heal_explorer_menu(true, CUR, &f, &|_| true);
+        assert_eq!((d, w), (HealDecision::PathDiffers, true));
+        assert_eq!(*f.writes.borrow(), 1);
+        // ikinci açılış: artık güncel, yazma yok (idempotent)
+        let (d, w) = heal_explorer_menu(true, CUR, &f, &|_| true);
+        assert_eq!((d, w), (HealDecision::UpToDate, false));
+        assert_eq!(*f.writes.borrow(), 1);
+    }
+
+    #[test]
+    fn missing_exe_rewrites() {
+        let f = Fake::with(Some(OLD));
+        let exists = |p: &str| !p.eq_ignore_ascii_case(OLD);
+        let (d, w) = heal_explorer_menu(true, CUR, &f, &exists);
+        assert_eq!((d, w), (HealDecision::ExeMissing, true));
+        assert!(f.entries.borrow().iter().all(|e| e.command.as_deref().unwrap().starts_with(&format!("\"{CUR}\""))));
+        assert!(f.entries.borrow().iter().all(|e| e.icon.as_deref() == Some(format!("{CUR},0").as_str())));
+    }
+
+    #[test]
+    fn missing_keys_recreated_when_setting_on() {
+        let f = Fake::with(None);
+        let (d, w) = heal_explorer_menu(true, CUR, &f, &|_| true);
+        assert_eq!((d, w), (HealDecision::KeysMissing, true));
+        // yalnızca bir girdinin komutu eksik
+        let f = Fake::with(Some(CUR));
+        f.entries.borrow_mut()[2].command = None;
+        let (d, w) = heal_explorer_menu(true, CUR, &f, &|_| true);
+        assert_eq!((d, w), (HealDecision::KeysMissing, true));
+    }
+
+    #[test]
+    fn setting_off_does_nothing() {
+        for exe in [Some(OLD), None] {
+            let f = Fake::with(exe);
+            let (d, w) = heal_explorer_menu(false, CUR, &f, &|_| false);
+            assert_eq!((d, w), (HealDecision::SettingOff, false));
+            assert_eq!(*f.writes.borrow(), 0);
+        }
+    }
+
+    #[test]
+    fn parses_registered_paths() {
+        assert_eq!(exe_from_command(r#""C:\Users\PC\Desktop\Fastplorer-0.10.7.exe" --open "%V""#).as_deref(), Some(OLD));
+        assert_eq!(exe_from_command(r#""C:\Users\PC\Desktop\Fastplorer-0.10.7.exe" --open "%1""#).as_deref(), Some(OLD));
+        assert_eq!(exe_from_icon(r"C:\Users\PC\Desktop\Fastplorer-0.10.7.exe,0").as_deref(), Some(OLD));
+        assert_eq!(norm_path(r"\\?\C:\A\b.exe"), r"c:\a\b.exe");
+    }
+}
+
+/// Kurulum: çalışan örneğin tepsi penceresine çıkış isteği gönderir. Gönderildiyse `true`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn request_quit_running_instance() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_APP};
+        let cls = win::wide(win::TRAY_CLASS);
+        let w = unsafe { FindWindowW(cls.as_ptr(), std::ptr::null()) };
+        if w.is_null() {
+            return false;
+        }
+        unsafe { PostMessageW(w, WM_APP + 21, 0, 0) != 0 }
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+/// Kurulum: çalışan örneği (tepsi penceresinin süreci) kapatır; yalnızca exe adı "fastplorer" ile
+/// başlıyorsa. Eski sürümler çıkış isteğini anlamadığı için son çare.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn terminate_running_instance() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
+        unsafe {
+            let cls = win::wide(win::TRAY_CLASS);
+            let w = FindWindowW(cls.as_ptr(), std::ptr::null());
+            if w.is_null() {
+                return false;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(w, &mut pid);
+            if pid == 0 {
+                return false;
+            }
+            let p = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if p.is_null() {
+                return false;
+            }
+            let mut buf = [0u16; 1024];
+            let mut n = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(p, 0, buf.as_mut_ptr(), &mut n) != 0;
+            let name = String::from_utf16_lossy(&buf[..n as usize]).to_lowercase();
+            let is_fp = ok && name.rsplit(['\\', '/']).next().is_some_and(|f| f.starts_with("fastplorer"));
+            let done = is_fp && TerminateProcess(p, 0) != 0;
+            CloseHandle(p);
+            if done {
+                crate::startup::log("kurulum: çalışan eski Fastplorer örneği kapatıldı");
+            }
+            done
+        }
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+/// Çalışan örneğin (tepsi penceresi) exe yolu; yoksa None.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn running_instance_exe() -> Option<String> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
+        unsafe {
+            let cls = win::wide(win::TRAY_CLASS);
+            let w = FindWindowW(cls.as_ptr(), std::ptr::null());
+            if w.is_null() {
+                return None;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(w, &mut pid);
+            let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if p.is_null() {
+                return None;
+            }
+            let mut buf = [0u16; 1024];
+            let mut n = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(p, 0, buf.as_mut_ptr(), &mut n) != 0;
+            CloseHandle(p);
+            ok.then(|| String::from_utf16_lossy(&buf[..n as usize]))
+        }
+    }
+    #[cfg(not(windows))]
+    None
 }

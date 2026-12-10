@@ -3,6 +3,8 @@
 
 #[macro_use]
 mod i18n;
+mod install;
+mod lucide;
 mod app;
 mod bin;
 mod config;
@@ -120,15 +122,26 @@ fn style(ctx: &egui::Context) {
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    let hidden = args.iter().any(|a| a == "--hidden" || a == "--arka-plan");
+    // Explorer sağ tık menüsü: "--open <yol>" (o klasöre gidilir; pencere gizli başlamaz)
+    let open = startup::open_arg(&args);
+    let hidden = open.is_none() && args.iter().any(|a| a == "--hidden" || a == "--arka-plan");
     let retry = startup::retry_arg(&args);
     // çalışma klasörüne güvenme (Windows açılışında System32 olur), açılış günlüğü, panik kaydı
     startup::prepare(&args);
     if retry > 0 {
         std::thread::sleep(startup::retry_delay(retry));
     }
+    // Kendi kendine kurulum (v0.10.10): %USERPROFILE%\bin\Fastplorer.exe dışından başlatıldıysa
+    // kendini oraya kopyalar, bin kopyasını aynı argümanlarla başlatır ve çıkar.
+    std::hint::black_box(&install::EMBEDDED);
+    #[cfg(windows)]
+    {
+        if install::run_install(&install::WinEnv, &args[1..]) == install::InstallOutcome::Relaunched {
+            return Ok(());
+        }
+    }
     // İkinci örnek: ilkine "göster" der ve sessizce çıkar (--hidden ile açılışta göstermez).
-    if !platform::single_instance(!hidden, retry > 0) {
+    if !platform::single_instance(!hidden, retry > 0, open.as_deref()) {
         return Ok(());
     }
     // eski "bul" verilerini (ilk açılışta bir kez) Fastplorer klasörüne taşı
@@ -141,6 +154,13 @@ fn main() -> eframe::Result<()> {
     if config.autostart {
         // ilk çalıştırmada varsayılan açık; her açılışta yolu tazele (exe taşınmış olabilir)
         let _ = platform::set_autostart(true, false);
+    }
+    // Explorer sağ tık menüsü kendi kendini onarır (arka planda): ayar açıksa kayıtlı exe yolu
+    // şu anki exe ile karşılaştırılır; farklıysa, exe yoksa ya da anahtarlar silinmişse yeniden yazılır.
+    platform::heal_explorer_menu_background(config.explorer_menu);
+    if let Some(p) = open {
+        // ilk örnek: arayüz ilk karede gösterir, sonra bu klasöre gider
+        platform::request_open(p);
     }
     // F9 ve tepsi simgesi arayüzden bağımsız başlar: --hidden ile pencere hiç çizilmese de çalışır
     platform::start_background(config.hotkey);

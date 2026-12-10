@@ -48,11 +48,13 @@ pub struct Config {
     /// Arayüz dili: "tr" ya da "en". Boşsa Windows arayüz diline göre seçilir (Türkçe değilse English).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub lang: String,
+    /// Explorer sağ tık menüsünde "Fastplorer ile aç" (HKCU, yönetici gerekmez). Varsayılan kapalı.
+    pub explorer_menu: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { hotkey: Hotkey::default(), autostart: true, terminal: "auto".into(), terminal_custom: String::new(), lang: String::new() }
+        Config { hotkey: Hotkey::default(), autostart: true, terminal: "auto".into(), terminal_custom: String::new(), lang: String::new(), explorer_menu: false }
     }
 }
 

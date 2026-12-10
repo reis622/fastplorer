@@ -68,6 +68,38 @@ fn unblock_self(exe: Option<&std::path::Path>) {
 }
 
 /// `--retry=N` argümanı (yeniden başlatma denemesi).
+/// "--open <yol>" ya da "--open=<yol>": Explorer sağ tık menüsünden açılacak klasör/dosya.
+/// Explorer'ın "%V" ile verdiği sürücü kökü `"C:\"` komut satırında `C:"` olarak gelir
+/// (ters bölü tırnağı kaçışlar): sondaki tırnaklar atılır, "C:" → "C:\".
+pub fn open_arg(args: &[String]) -> Option<String> {
+    let mut it = args.iter().skip(1);
+    let mut raw = None;
+    while let Some(a) = it.next() {
+        if a == "--open" || a == "--ac" {
+            raw = it.next().cloned();
+            break;
+        }
+        if let Some(v) = a.strip_prefix("--open=") {
+            raw = Some(v.to_string());
+            break;
+        }
+    }
+    clean_open_path(&raw?)
+}
+
+/// Yol temizliği: boşluk ve tırnaklar atılır; yalnızca sürücü harfi ("C:") kök yapılır ("C:\").
+pub fn clean_open_path(s: &str) -> Option<String> {
+    let t = s.trim().trim_matches('"').trim();
+    if t.is_empty() || t.starts_with("--") {
+        return None;
+    }
+    let b = t.as_bytes();
+    if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        return Some(format!("{t}\\"));
+    }
+    Some(t.to_string())
+}
+
 pub fn retry_arg(args: &[String]) -> u32 {
     args.iter().find_map(|a| a.strip_prefix("--retry=")).and_then(|v| v.parse().ok()).unwrap_or(0)
 }
@@ -106,6 +138,20 @@ mod tests {
     #[test]
     fn retry_args() {
         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(open_arg(&a(&["x.exe", "--open", "C:\\Users\\kullanici\\Belgeler"])).as_deref(), Some("C:\\Users\\kullanici\\Belgeler"));
+        assert_eq!(open_arg(&a(&["x.exe", "--open=D:\\Proje Klasörü"])).as_deref(), Some("D:\\Proje Klasörü"));
+        // sürücü kökü: "C:\" komut satırında C:" olarak gelir
+        assert_eq!(open_arg(&a(&["x.exe", "--open", "C:\""])).as_deref(), Some("C:\\"));
+        assert_eq!(open_arg(&a(&["x.exe", "--open", "C:\\"])).as_deref(), Some("C:\\"));
+        assert_eq!(open_arg(&a(&["x.exe", "--open", "d:"])).as_deref(), Some("d:\\"));
+        assert_eq!(open_arg(&a(&["x.exe", "--open", "\"E:\\a b\\c.txt\""])).as_deref(), Some("E:\\a b\\c.txt"));
+        assert_eq!(open_arg(&a(&["x.exe", "--hidden", "--open", "C:\\x", "--retry=2"])).as_deref(), Some("C:\\x"));
+        // eksik / boş / başka bayrak
+        assert_eq!(open_arg(&a(&["x.exe", "--open"])), None);
+        assert_eq!(open_arg(&a(&["x.exe", "--open", "  "])), None);
+        assert_eq!(open_arg(&a(&["x.exe", "--open", "--hidden"])), None);
+        assert_eq!(open_arg(&a(&["x.exe", "--hidden"])), None);
+        assert_eq!(open_arg(&a(&["--open"])), None);
         assert_eq!(retry_arg(&a(&["x.exe", "--hidden"])), 0);
         assert_eq!(retry_arg(&a(&["x.exe", "--hidden", "--retry=3"])), 3);
         assert_eq!(retry_arg(&a(&["x.exe", "--retry=abc"])), 0);

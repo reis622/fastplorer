@@ -148,6 +148,48 @@ fn menu_size(m: &Menu, l: &Layout) -> Vec2 {
     vec2(MENU_W, body + menu_chrome_h(m))
 }
 
+/// Kilit simgesi: Lucide `lock` / `lock-open` (ISC lisansı, bkz. README). 24'lük ızgaradaki
+/// çizim 16 piksellik ızgaraya ölçeklenip 2 px çizgilerle piksel sınırına oturtulur (net).
+/// `c`: simge kutusunun (16×16) merkezi. Açık kilitte kelepçenin sol bacağı gövdede kalır,
+/// ağzı sağa açılır (Lucide ile aynı yön).
+fn paint_lock(p: &Painter, c: Pos2, locked: bool, col: Color32) {
+    let ppp = p.pixels_per_point();
+    // birim: tam sayı fiziksel piksel (100 %: 1, 200 %: 2 …), noktaya çevrilmiş
+    let u = ppp.round().max(1.0) / ppp;
+    // kutunun sol üst köşesi fiziksel piksel sınırında
+    let ox = ((c.x - 8.0 * u) * ppp).round() / ppp;
+    let oy = ((c.y - 8.0 * u) * ppp).round() / ppp;
+    let q = |x: f32, y: f32| pos2(ox + x * u, oy + y * u);
+    let st = Stroke::new(2.0 * u, col);
+    // gövde: Lucide rect x=3 y=11 18×11 r=2 → çizgi merkezi 2..14 × 8..15
+    p.rect_stroke(Rect::from_min_max(q(2.0, 8.0), q(14.0, 15.0)), CornerRadius::same((2.0 * u * ppp).round().clamp(1.0, 255.0) as u8), st, StrokeKind::Middle);
+    // kelepçe: bacaklar x=5 ve x=11, yay merkezi (8, 5), yarıçap 3
+    let arc = |a0: f32, a1: f32| -> Vec<Pos2> {
+        (0..=20)
+            .map(|j| {
+                let a = a0 + (a1 - a0) * j as f32 / 20.0;
+                q(8.0 + a.cos() * 3.0, 5.0 + a.sin() * 3.0)
+            })
+            .collect()
+    };
+    use std::f32::consts::PI;
+    let mut pts = vec![q(5.0, 8.0), q(5.0, 5.0)];
+    if locked {
+        // M7 11V7a5 5 0 0 1 10 0v4
+        pts.extend(arc(PI, 2.0 * PI));
+        pts.push(q(11.0, 8.0));
+        p.add(Shape::line(pts, st));
+    } else {
+        // M7 11V7a5 5 0 0 1 9.9-1 : yay sağ üstte, sağ bacak yok (ağız sağa açık)
+        let end = PI + PI * 0.87;
+        pts.extend(arc(PI, end));
+        let tip = q(8.0 + end.cos() * 3.0, 5.0 + end.sin() * 3.0);
+        p.add(Shape::line(pts, st));
+        // Lucide'deki yuvarlak uç
+        p.circle_filled(tip, u, col);
+    }
+}
+
 fn paint_gear(p: &Painter, c: Pos2, col: Color32) {
     for k in 0..8 {
         let a = k as f32 * std::f32::consts::TAU / 8.0;
@@ -385,9 +427,71 @@ fn paint_icon(ui: &Ui, p: &Painter, c: Pos2, it: &Item, thumb: Option<&egui::Tex
     }
 }
 
+/// Sol kenar → tutamaç kutusu ve tutamaç kutusu → mod çipi boşluğu (nokta).
+const LEFT_PAD: f32 = 12.0;
+/// Tutamaç kutusunun kenarı (nokta).
+const HANDLE_TILE: f32 = 28.0;
+/// Sol simgenin (büyüteç / tutamaç) merkezi: 12 + 14 = 26.
+const LEFT_ICON_CX: f32 = LEFT_PAD + HANDLE_TILE / 2.0;
+/// Mod çipinin ("İsim F1") solu: 12 + 28 + 12 = 52.
+const MODE_CHIP_LEFT: f32 = LEFT_PAD + HANDLE_TILE + LEFT_PAD;
+
 fn paint_magnifier(p: &Painter, c: Pos2, col: Color32) {
     p.circle_stroke(pos2(c.x - 1.5, c.y - 1.5), 5.6, Stroke::new(1.6, col));
     p.line_segment([pos2(c.x + 2.7, c.y + 2.7), pos2(c.x + 6.5, c.y + 6.5)], Stroke::new(1.8, col));
+}
+
+/// Kilitliyken büyüteç yerine çizilen "taşı" simgesi. Adayları değiştirmek için yalnızca
+/// `MOVE_ICON` sabitini değiştirmek yeter (hepsi Lucide yollarından çizilir, bkz. lucide.rs).
+#[derive(Clone, Copy)]
+#[allow(dead_code)] // aday simgeler: yalnızca seçilen kullanılır
+enum MoveIcon {
+    /// Lucide `move` (dört yönlü ok)
+    Move,
+    /// Lucide `grip` (3×3 nokta)
+    Grip,
+    /// Lucide `grip-vertical` (2×3 nokta)
+    GripVertical,
+    /// Lucide `hand-grab` (tutan el)
+    HandGrab,
+}
+const MOVE_ICON: MoveIcon = MoveIcon::GripVertical;
+
+fn paint_move_icon(p: &Painter, c: Pos2, col: Color32) {
+    let g = match MOVE_ICON {
+        MoveIcon::Move => &crate::lucide::MOVE,
+        MoveIcon::Grip => &crate::lucide::GRIP,
+        MoveIcon::GripVertical => &crate::lucide::GRIP_VERTICAL,
+        MoveIcon::HandGrab => &crate::lucide::HAND_GRAB,
+    };
+    paint_glyph(p, c, g, 16.0, col);
+}
+
+/// Lucide simgesi (24'lük ızgara) `size` noktalık kutuya, `c` merkezli çizer; uçlar yuvarlak.
+fn paint_glyph(p: &Painter, c: Pos2, g: &crate::lucide::Glyph, size: f32, col: Color32) {
+    let k = size / 24.0;
+    let sw = (2.0 * k).max(1.5);
+    let o = pos2(c.x - size / 2.0, c.y - size / 2.0);
+    let q = |(x, y): (f32, f32)| pos2(o.x + x * k, o.y + y * k);
+    let st = Stroke::new(sw, col);
+    for d in g.paths {
+        for sub in crate::lucide::parse(d) {
+            let pts: Vec<Pos2> = sub.iter().map(|&v| q(v)).collect();
+            // köşe noktalarını (ok uçları) ve uçları yuvarla
+            if pts.len() <= 4 {
+                for v in &pts {
+                    p.circle_filled(*v, sw / 2.0, col);
+                }
+            } else {
+                p.circle_filled(pts[0], sw / 2.0, col);
+                p.circle_filled(*pts.last().unwrap(), sw / 2.0, col);
+            }
+            p.add(Shape::line(pts, st));
+        }
+    }
+    for &(x, y, r) in g.dots {
+        p.circle_filled(q((x, y)), (r + 1.0) * k, col);
+    }
 }
 
 fn paint_keycap(p: &Painter, c: Pos2, col: Color32) {
@@ -433,8 +537,29 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     painter.rect_filled(Rect::from_min_size(panel.min, vec2(panel.width(), SEARCH_H)), CornerRadius::ZERO, t::PANEL_TOP);
     painter.rect_filled(l.footer, CornerRadius::ZERO, t::FOOTER);
 
-    // arama satırı
-    paint_magnifier(&painter, pos2(panel.left() + 28.0, panel.top() + SEARCH_H / 2.0), Color32::from_rgb(0x8b, 0x91, 0x9a));
+    // arama satırı. Sol düzen: [kenar 12] tutamaç kutusu 28 [12] mod çipi → çip 52'den başlar.
+    // Büyüteç (kilitsiz) ile tutamaç kutusu (kilitli) aynı merkezde; kenar boşluğu = kutu ile çip arası
+    // boşluk (12), kilitliyken de kilitsizken de aynı.
+    let icon_c = pos2(panel.left() + LEFT_ICON_CX, panel.top() + SEARCH_H / 2.0);
+    if app.locked {
+        // kilitliyken büyüteç "taşı" simgesine döner: tutup sürükleyince pencere taşınır
+        let r = Rect::from_min_max(pos2(panel.left() + LEFT_PAD - 4.0, panel.top()), pos2(panel.left() + MODE_CHIP_LEFT - 2.0, panel.top() + SEARCH_H));
+        let resp = ui.interact(r, Id::unique("fp-move-handle"), egui::Sense::click_and_drag());
+        let hot = resp.hovered() || resp.dragged();
+        if hot {
+            ui.ctx().set_cursor_icon(CursorIcon::Move);
+        }
+        if resp.drag_started_by(PointerButton::Primary) {
+            crate::platform::start_drag(&ctx);
+        }
+        // kilitli kilit simgesiyle aynı dil: vurgulu (accent_dim) zemin + açık mavi simge;
+        // üzerine gelince zemin belirginleşir ve simge ön plan rengine döner (dişli gibi)
+        let bg = Rect::from_center_size(icon_c, vec2(28.0, 28.0));
+        painter.rect_filled(bg, CornerRadius::same(6), if hot { t::hit_bg(false) } else { t::accent_dim() });
+        paint_move_icon(&painter, icon_c, if hot { t::FG } else { t::ICON_ACTIVE });
+    } else {
+        paint_magnifier(&painter, icon_c, t::ICON_IDLE);
+    }
     // sağdaki çip: uzantı süzgeci "pdf ✕"
     let mut chip_x = panel.right() - 16.0;
     let mut ext_chip_x: Option<Rect> = None;
@@ -444,7 +569,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         let tw = text_w(&painter, e, sb(12.0));
         let r = Rect::from_min_max(pos2(chip_x - tw - 38.0, cy - 12.0), pos2(chip_x, cy + 12.0));
         painter.rect(r, CornerRadius::same(12), t::accent_dim(), Stroke::new(1.0, t::ACCENT.gamma_multiply(0.6)), StrokeKind::Inside);
-        painter.text(pos2(r.left() + 12.0, cy), Align2::LEFT_CENTER, e, sb(12.0), Color32::from_rgb(0xcf, 0xe4, 0xf7));
+        painter.text(pos2(r.left() + 12.0, cy), Align2::LEFT_CENTER, e, sb(12.0), t::ICON_ACTIVE);
         let xr = Rect::from_center_size(pos2(r.right() - 13.0, cy), vec2(18.0, 18.0));
         paint_x(&painter, xr.center(), 3.5, Color32::from_rgb(0xa8, 0xcf, 0xf0));
         ext_chip_x = Some(xr.expand(2.0));
@@ -464,12 +589,12 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         let (bg, bd, fgc) = match kind {
             3 => (Color32::from_rgb(0x36, 0x2c, 0x1c), Color32::from_rgb(0xe8, 0xb0, 0x60).gamma_multiply(0.6), Color32::from_rgb(0xf3, 0xd2, 0x9a)),
             2 => (Color32::from_rgb(0x2a, 0x2f, 0x24), t::OK.gamma_multiply(0.6), Color32::from_rgb(0xc8, 0xe6, 0xb0)),
-            1 => (t::accent_dim(), t::ACCENT.gamma_multiply(0.6), Color32::from_rgb(0xcf, 0xe4, 0xf7)),
+            1 => (t::accent_dim(), t::ACCENT.gamma_multiply(0.6), t::ICON_ACTIVE),
             _ => (Color32::from_rgb(0x2a, 0x2d, 0x34), Color32::from_rgb(0x3a, 0x3e, 0x46), t::KEY),
         };
         let tw = text_w(&painter, lab, sb(11.5));
         let fw = text_w(&painter, "F1", reg(9.5));
-        let r = Rect::from_min_size(pos2(panel.left() + 44.0, cy - 11.0), vec2(tw + fw + 26.0, 22.0));
+        let r = Rect::from_min_size(pos2(panel.left() + MODE_CHIP_LEFT, cy - 11.0), vec2(tw + fw + 26.0, 22.0));
         let hov = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| r.contains(p));
         let bg = if hov { bg.gamma_multiply(1.35) } else { bg };
         painter.rect(r, CornerRadius::same(11), bg, Stroke::new(1.0, bd), StrokeKind::Inside);
@@ -481,7 +606,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
             // ipucu: ileri/geri (en üst katmanda)
             let tp = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::unique("fp-mode-tip")));
             let l1 = t!("F1 / tık: ileri · Shift+F1 / sağ tık: geri", "F1 / click: next · Shift+F1 / right-click: back");
-            let l2 = t!("İsim · Uzantı · İçerik  ·  /komut yazınca: terminalde çalıştır", "Name · Extension · Content  ·  type /command: run in terminal");
+            let l2 = t!("İsim · Uzantı · İçerik  ·  >komut yazınca: terminalde çalıştır", "Name · Extension · Content  ·  type >command: run in terminal");
             let w = text_w(&tp, l1, reg(11.5)).max(text_w(&tp, l2, reg(11.0))) + 24.0;
             let tr = Rect::from_min_size(pos2(r.left(), r.bottom() + 8.0), vec2(w, 46.0));
             tp.rect_filled(tr.translate(vec2(0.0, 3.0)), CornerRadius::same(8), Color32::from_black_alpha(90));
@@ -614,7 +739,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
                     let r = Rect::from_min_max(pos2(right_limit - tw - 34.0, y - 10.0), pos2(right_limit, y + 10.0));
                     painter.rect_filled(r, CornerRadius::same(10), t::accent_dim());
                     paint_check(&painter, pos2(r.left() + 13.0, y), true);
-                    painter.text(pos2(r.left() + 26.0, y), Align2::LEFT_CENTER, &lab, sb(11.5), Color32::from_rgb(0xcf, 0xe4, 0xf7));
+                    painter.text(pos2(r.left() + 26.0, y), Align2::LEFT_CENTER, &lab, sb(11.5), t::ICON_ACTIVE);
                     right_limit = r.left() - 12.0;
                     if app.browse.is_none() {
                         painter.text(pos2(x, y), Align2::LEFT_CENTER, t!("Boşluk ya da tık ile işaretleyin · Ctrl+A ile hepsini seçin", "Mark with Space or click · Ctrl+A selects all"), f.clone(), t::TEXT2);
@@ -701,14 +826,51 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
             _ => "",
         };
         if app.cmd_line().is_some() {
-            // "/komut" kartı
-            let one = app.cmd_list().into_iter().next().unwrap_or_default();
+            // ">komut" kartı (birden çok pencerede pencere başına bir kart)
+            let wins = app.cmd_windows();
+            let one = wins.first().and_then(|w| w.first()).cloned().unwrap_or_default();
             let q = one.as_str();
             let dir = app.cmd_dir().unwrap_or_else(|| t!("kullanıcı klasörü", "user folder").into());
             let r = row_rect(&l, 0);
-            let cmds = app.cmd_list();
-            let enter_hint = if matches!(app.term_choice(), crate::terminal::Term::Hyper | crate::terminal::Term::Custom) { t!("terminali bu klasörde aç · komut panoya kopyalanır", "open the terminal here · the command is copied") } else { t!("terminalde çalıştır (ayrı pencere, açık kalır)", "run in terminal (separate window, stays open)") };
-            if cmds.len() > 1 {
+            let cmds: Vec<String> = wins.first().cloned().unwrap_or_default();
+            let copy_term = matches!(app.term_choice(), crate::terminal::Term::Hyper | crate::terminal::Term::Custom);
+            let enter_hint = match (copy_term, wins.len() > 1) {
+                (true, false) => t!("terminali bu klasörde aç · komut panoya kopyalanır", "open the terminal here · the command is copied"),
+                (true, true) => t!("terminali bu klasörde bir kez aç · bütün komutlar panoya kopyalanır", "open the terminal here once · all commands are copied"),
+                (false, false) => t!("terminalde çalıştır (ayrı pencere, açık kalır)", "run in terminal (separate window, stays open)"),
+                (false, true) => t!("her pencereyi ayrı terminalde çalıştır (açık kalır)", "run each window in its own terminal (stays open)"),
+            };
+            if wins.len() > 1 {
+                // birden çok pencere: pencere başına numaralı komutlar
+                let clip = painter.clip_rect().intersect(l.list_rect);
+                let mut top = r.top() + 6.0;
+                let x0 = r.left() + 12.0;
+                let w = r.width() - 24.0;
+                for (k, cmds) in wins.iter().enumerate() {
+                    let card = Rect::from_min_size(pos2(x0, top), vec2(w, cmd_window_card_height(cmds.len())));
+                    let painter = painter.with_clip_rect(card.intersect(clip));
+                    painter.rect(card, CornerRadius::same(10), Color32::from_rgb(0x1b, 0x1e, 0x24), Stroke::new(1.0, Color32::from_rgb(0x34, 0x38, 0x40)), StrokeKind::Inside);
+                    painter.rect_filled(Rect::from_min_max(pos2(card.left(), card.top() + 10.0), pos2(card.left() + 3.0, card.bottom() - 10.0)), CornerRadius::same(2), Color32::from_rgb(0xe8, 0xb0, 0x60));
+                    paint_terminal(&painter, pos2(card.left() + 28.0, card.top() + 22.0), Color32::from_rgb(0xf3, 0xd2, 0x9a));
+                    let x = card.left() + 48.0;
+                    let hr = painter.text(pos2(x, card.top() + 22.0), Align2::LEFT_CENTER, tf!("Pencere {}", "Window {}", k + 1), sb(13.0), Color32::from_rgb(0xe8, 0xb0, 0x60));
+                    let info = if cmds.len() == 1 { t!("1 komut", "1 command").to_string() } else { tf!("{} komut · sırayla, biri başarısız olursa durur", "{} commands · in order, stop if one fails", cmds.len()) };
+                    painter.text(pos2(hr.right() + 10.0, card.top() + 22.0), Align2::LEFT_CENTER, info, reg(11.5), t::TEXT2);
+                    let mut y = card.top() + 44.0;
+                    for (i, c) in cmds.iter().enumerate() {
+                        let nr = painter.text(pos2(x + 18.0, y), Align2::RIGHT_CENTER, format!("{}.", i + 1), FontId::monospace(13.5), t::TEXT3);
+                        painter.text(pos2(nr.right() + 8.0, y), Align2::LEFT_CENTER, c, FontId::monospace(13.5), t::FG);
+                        y += 20.0;
+                    }
+                    top = card.bottom() + 8.0;
+                }
+                let painter = painter.with_clip_rect(clip);
+                let x = x0 + 16.0;
+                let g = painter.layout_job(job(&tf!("Klasör: {dir}", "Folder: {dir}"), reg(11.5), t::TEXT2, w - 32.0));
+                painter.galley(pos2(x, top + 2.0), g, t::TEXT2);
+                let kx = painter.text(pos2(x, top + 30.0), Align2::LEFT_CENTER, "Enter", sb(11.5), t::KEY);
+                painter.text(pos2(kx.right() + 6.0, top + 30.0), Align2::LEFT_CENTER, enter_hint, reg(11.5), t::TEXT2);
+            } else if cmds.len() > 1 {
                 // birden çok komut: numaralı satırlar
                 let card = Rect::from_min_size(pos2(r.left() + 12.0, r.top() + 6.0), vec2(r.width() - 24.0, cmd_card_height(cmds.len())));
                 let painter = painter.with_clip_rect(card.intersect(painter.clip_rect()).intersect(l.list_rect));
@@ -729,7 +891,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
                 let kx = painter.text(pos2(x, y + 30.0), Align2::LEFT_CENTER, "Enter", sb(11.5), t::KEY);
                 painter.text(pos2(kx.right() + 6.0, y + 30.0), Align2::LEFT_CENTER, enter_hint, reg(11.5), t::TEXT2);
             } else if q.is_empty() {
-                painter.text(pos2(r.left() + 20.0, r.center().y), Align2::LEFT_CENTER, t!("Komutu '/' işaretinden sonra yazın (ör. /ipconfig) · Enter ile terminalde çalışır", "Type the command after '/' (e.g. /ipconfig) · Enter runs it in a terminal"), reg(13.0), t::TEXT3);
+                painter.text(pos2(r.left() + 20.0, r.center().y), Align2::LEFT_CENTER, t!("Komutu '>' işaretinden sonra yazın (ör. >ipconfig) · '>' sonraki komut, '>>' yeni pencere", "Type the command after '>' (e.g. >ipconfig) · '>' next command, '>>' new window"), reg(13.0), t::TEXT3);
             } else {
                 let card = Rect::from_min_size(pos2(r.left() + 12.0, r.top() + 6.0), vec2(r.width() - 24.0, 92.0));
                 let painter = painter.with_clip_rect(card.intersect(painter.clip_rect()));
@@ -768,6 +930,17 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
                 if editing_term { t!("Kaydet", "Save").into() } else { app.term_label() },
             ),
             ("Dil / Language".into(), t!("Arayüz dili · Enter ya da Sol/Sağ ile değiştir", "Interface language · change with Enter or Left/Right").into(), crate::i18n::get().label().into()),
+            (
+                t!("Explorer sağ tık menüsü", "Explorer right-click menu").into(),
+                if let Some(b) = &app.bin_installed {
+                    tf!("Fastplorer bin klasörüne kuruldu: {}", "Fastplorer was installed to the bin folder: {}", b)
+                } else if app.menu_healed && app.config.explorer_menu {
+                    t!("Sağ tık menüsü bu exe'ye güncellendi", "Right-click menu was updated to this exe").into()
+                } else {
+                    t!("Klasör, sürücü ve dosyalarda 'Fastplorer ile aç' · Enter ile aç/kapat", "'Open in Fastplorer' on folders, drives and files · Enter to toggle").into()
+                },
+                if app.config.explorer_menu { t!("Açık", "On").into() } else { t!("Kapalı", "Off").into() },
+            ),
         ];
         for (k, (title, sub, val)) in rows.iter().enumerate() {
             let r = row_rect(&l, k);
@@ -781,12 +954,13 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
                 0 => paint_keycap(&list_clip, ic, Color32::from_rgb(0xa8, 0xcf, 0xf0)),
                 1 => paint_gear(&list_clip, ic, Color32::from_rgb(0xa8, 0xcf, 0xf0)),
                 3 => paint_globe(&list_clip, ic, Color32::from_rgb(0xa8, 0xcf, 0xf0)),
+                4 => paint_gear(&list_clip, ic, Color32::from_rgb(0xa8, 0xcf, 0xf0)),
                 _ => paint_terminal(&list_clip, ic, Color32::from_rgb(0xa8, 0xcf, 0xf0)),
             }
             list_clip.text(pos2(r.left() + 54.0, r.top() + 9.0), Align2::LEFT_TOP, title, sb(14.0), t::FG);
             list_clip.text(pos2(r.left() + 54.0, r.top() + 29.0), Align2::LEFT_TOP, sub, reg(11.5), t::TEXT2);
             // değer düğmesi
-            let on = k == 1 && app.config.autostart;
+            let on = (k == 1 && app.config.autostart) || (k == 4 && app.config.explorer_menu);
             let tw = text_w(&list_clip, val, sb(12.5));
             let br = Rect::from_min_max(pos2(r.right() - 24.0 - tw - 24.0, r.center().y - 14.0), pos2(r.right() - 24.0, r.center().y + 14.0));
             let (bg, fgc) = if (app.recording && k == 0) || (editing_term && k == 2) {
@@ -1026,19 +1200,26 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     let gear_rect = Rect::from_center_size(gear_c, vec2(24.0, 24.0));
     let gear_hover = pointer.is_some_and(|p| gear_rect.contains(p));
     paint_gear(&painter, gear_c, if gear_hover { t::FG } else { Color32::from_rgb(0x7a, 0x80, 0x88) });
-    let hk_label = app.config.hotkey.label();
-    let hk = if crate::platform::hotkey_ok() { hk_label } else { tf!("{hk_label} kullanılamıyor", "{hk_label} unavailable") };
-    let hcol = if crate::platform::hotkey_ok() { Color32::from_rgb(0x7a, 0x80, 0x88) } else { t::ERR };
-    let rs = painter.text(pos2(gear_rect.left() - 4.0, fy), Align2::RIGHT_CENTER, "Ctrl+S", sb(10.5), t::KEY.gamma_multiply(0.8));
+    let rs = painter.text(pos2(gear_rect.left() - 4.0, fy), Align2::RIGHT_CENTER, "Ctrl+S", sb(10.5), t::KEY);
     painter.line_segment([pos2(rs.left() - 9.0, fy - 6.0), pos2(rs.left() - 9.0, fy + 6.0)], Stroke::new(1.0, t::line()));
-    let r = painter.text(pos2(rs.left() - 18.0, fy), Align2::RIGHT_CENTER, &hk, reg(11.0), hcol);
-    paint_keycap(&painter, pos2(r.left() - 11.0, fy), hcol.gamma_multiply(0.8));
-    let hk_rect = r.expand2(vec2(18.0, 8.0));
+    // kilit: "Ctrl+L [kilit]" (F9 göstergesinin yerinde; genel kısayol F9 çalışmaya devam eder).
+    // Simge kutusu sabit 16 px, yazı sabit → kilitle/aç hiçbir şeyi kaydırmaz.
+    let lock_c = pos2(rs.left() - 18.0 - 8.0, fy);
+    let r = painter.text(pos2(lock_c.x - 8.0 - 5.0, fy), Align2::RIGHT_CENTER, "Ctrl+L", sb(10.5), t::KEY);
+    let lock_rect = Rect::from_min_max(pos2(r.left() - 7.0, l.footer.top() + 4.0), pos2(lock_c.x + 8.0 + 6.0, l.footer.bottom() - 4.0));
+    let lock_hover = pointer.is_some_and(|p| lock_rect.contains(p));
+    if app.locked {
+        painter.rect_filled(lock_rect, CornerRadius::same(6), t::accent_dim());
+    } else if lock_hover {
+        painter.rect_filled(lock_rect, CornerRadius::same(6), Color32::from_white_alpha(12));
+    }
+    let lock_col = if app.locked { t::ICON_ACTIVE } else { t::KEY };
+    paint_lock(&painter, lock_c, app.locked, lock_col);
     // Ctrl+S yazısı da dişli gibi tıklanır
     let gear_rect = gear_rect.union(rs.expand2(vec2(4.0, 8.0)));
     if app.toast.is_none() {
         // ipuçları: her biri tıklanınca işini yapar (yalnızca fareyle kullanım); sağdaki kısayol alanına taşmaz
-        let limit = r.left() - 30.0;
+        let limit = lock_rect.left() - 10.0;
         let mut x = l.footer.left() + 16.0;
         for (k, lab) in hints {
             let w = text_w(&painter, k, sb(10.5)) + 4.0 + text_w(&painter, lab, reg(10.5));
@@ -1183,7 +1364,13 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
                 };
             }
         }
-        (i.pointer.primary_clicked(), i.pointer.button_double_clicked(PointerButton::Primary), i.pointer.secondary_clicked(), i.modifiers.alt, wheel)
+        (
+            i.pointer.primary_clicked(),
+            i.pointer.button_double_clicked(PointerButton::Primary) || i.pointer.button_triple_clicked(PointerButton::Primary),
+            i.pointer.secondary_clicked(),
+            i.modifiers.alt,
+            wheel,
+        )
     });
     let (mod_ctrl, mod_shift) = ctx.input(|i| (i.modifiers.command, i.modifiers.shift));
     let pos = ctx.input(|i| i.pointer.interact_pos());
@@ -1281,7 +1468,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
                 || preview_img_rect.is_some_and(|r| r.contains(p))
                 || gear_rect.contains(p)
                 || clip_x.is_some_and(|r| r.contains(p))
-                || hk_rect.contains(p)
+                || lock_rect.contains(p)
                 || ext_chip_x.is_some_and(|r| r.contains(p))
                 || mode_chip.is_some_and(|r| r.contains(p))
                 || settings_hits.iter().any(|(r, _)| r.contains(p)))
@@ -1293,7 +1480,9 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
             if clicked {
                 if clip_x.is_some_and(|r| r.contains(p)) {
                     app.clear_clip();
-                } else if gear_rect.contains(p) || hk_rect.contains(p) {
+                } else if lock_rect.contains(p) {
+                    app.run(Act::ToggleLock, &ctx);
+                } else if gear_rect.contains(p) {
                     if app.mode == Mode::Settings {
                         app.escape(&ctx);
                     } else {
@@ -1326,6 +1515,18 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
                     if app.edit.is_none() && i < app.items.len() {
                         app.crumb_sel = None;
                         let dbl_open = dbl && !mod_ctrl && !mod_shift && !alt;
+                        let plain = !mod_ctrl && !mod_shift && !alt;
+                        // Seçili/odaklı satıra (süre sınırı olmadan) bir kez daha tıklamak açar.
+                        // Kimlik yol + içerik satırı ile karşılaştırılır (sıra değişse de yanlış öğe açılmaz).
+                        let already_sel = plain
+                            && !app.multi
+                            && app
+                                .items
+                                .get(app.sel)
+                                .zip(app.items.get(i))
+                                .is_some_and(|(s, c)| crate::app::item_key(s) == crate::app::item_key(c));
+                        let swallow = dbl && app.click_opened;
+                        let click_again_open = already_sel && !swallow;
                         if mod_ctrl && mod_shift && !alt {
                             app.select_range_add(i);
                         } else if mod_ctrl && !alt {
@@ -1339,12 +1540,18 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
                         app.request_preview();
                         if alt {
                             app.activate(i, true, &ctx);
-                        } else if dbl_open {
+                        } else if (dbl_open && !swallow) || click_again_open {
+                            app.click_opened = true;
                             app.activate(i, false, &ctx);
+                        } else if plain {
+                            app.click_opened = false;
+                        }
+                        if !plain {
+                            app.click_opened = false;
                         }
                     }
                 } else if !panel.contains(p) {
-                    crate::platform::hide(&ctx);
+                    app.auto_hide(&ctx);
                 }
             }
             if sec && mode_chip.is_some_and(|r| r.contains(p)) {

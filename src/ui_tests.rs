@@ -1089,19 +1089,20 @@ scenario!(sort_tokens_folder_and_not_sticky, sort_tokens_folder_and_not_sticky_c
     }
 });
 
-scenario!(slash_command, slash_command_child, |h| {
+scenario!(gt_command, gt_command_child, |h| {
     let dir = h.dir("Belgeler");
     h.app.enter_browse(&dir);
     h.wait("liste", |a| !a.items.is_empty());
-    h.frame(vec![Event::Text("/".into())]);
+    h.frame(vec![Event::Text(">".into())]);
     h.frame(vec![]);
-    assert!(h.app.is_cmd() && h.app.items.is_empty(), "'/' ile başlayan metin komuttur");
+    assert!(h.app.is_cmd() && h.app.items.is_empty(), "'>' ile başlayan metin komuttur");
     h.key(Key::Enter, Modifiers::NONE);
-    assert!(h.app.toast.as_ref().is_some_and(|t| t.0.starts_with("Çalıştırılacak komutu yazın")), "boş komut çalıştırılmaz: {:?}", h.app.toast);
+    assert!(h.app.toast.as_ref().is_some_and(|t| t.0.starts_with("Çalıştırılacak komutu")), "boş komut çalıştırılmaz: {:?}", h.app.toast);
     h.frame(vec![Event::Text("ipconfig /all".into())]);
     h.frame(vec![]);
-    assert_eq!(h.app.query, "/ipconfig /all");
-    assert_eq!(h.app.cmd_line(), Some("ipconfig /all"));
+    assert_eq!(h.app.query, ">ipconfig /all");
+    assert_eq!(h.app.cmd_line(), Some(">ipconfig /all"));
+    assert_eq!(h.app.cmd_windows(), vec![vec!["ipconfig /all".to_string()]]);
     assert_eq!(h.app.cmd_dir().as_deref(), Some(dir.as_str()), "komut gözatılan klasörde çalışır");
     assert!(h.app.items.is_empty() && h.app.content_query().is_none() && h.app.sort_spec().is_none(), "komutta arama/sıralama yok");
     h.app.toast = None;
@@ -1111,7 +1112,7 @@ scenario!(slash_command, slash_command_child, |h| {
     assert!(t.iter().any(|s| s == "Terminalde çalıştır"), "alt çubuk: {t:?}");
     // Ctrl+1/2/3 komutta belirteç yazmaz
     h.key(Key::Num2, ctrl());
-    assert_eq!(h.app.query, "/ipconfig /all");
+    assert_eq!(h.app.query, ">ipconfig /all");
     // F1 döngüsünde Komut yok
     assert!(!format!("{:?}", h.app.mode).contains("Cmd"));
     // Esc: komut silinir, pencere gizlenmez, klasör listesi geri gelir
@@ -1119,9 +1120,17 @@ scenario!(slash_command, slash_command_child, |h| {
     assert!(!hid(&out), "Esc komuttan çıkar, pencereyi gizlemez");
     assert!(h.app.query.is_empty() && !h.app.is_cmd());
     h.wait("liste geri gelir", |a| !a.items.is_empty());
-    // "/" ortada: komut değil
-    h.frame(vec![Event::Text("a/b".into())]);
+    // ">" ortada: komut değil
+    h.frame(vec![Event::Text("a>b".into())]);
     assert!(!h.app.is_cmd());
+    // "/" ile başlayan metin artık normal aramadır
+    h.app.query = "/rapor".into();
+    h.frame(vec![]);
+    assert!(!h.app.is_cmd() && h.app.cmd_line().is_none() && h.app.search_text() == "/rapor", "'/' komut değil");
+    // içerik modunda bile ">" komuttur; ">" artık içerik araması öneki değil
+    h.app.query = "  >dir".into();
+    h.frame(vec![]);
+    assert!(h.app.is_cmd() && h.app.content_query().is_none());
 });
 
 scenario!(shift_f1_cycles_back, shift_f1_cycles_back_child, |h| {
@@ -1178,46 +1187,234 @@ scenario!(shift_f1_cycles_back, shift_f1_cycles_back_child, |h| {
 });
 
 #[test]
-fn command_splitting() {
-    let s = |x: &str| split_commands(x);
-    assert_eq!(
-        s(r"git clone https://github.com/u/p //cd p //cargo build --release //copy target\release\p.exe C:\bin"),
-        ["git clone https://github.com/u/p", "cd p", "cargo build --release", r"copy target\release\p.exe C:\bin"]
-    );
-    assert_eq!(s("ipconfig /all //dir"), ["ipconfig /all", "dir"]);
-    // boşluksuz "//" komutun parçası (URL'ler)
-    assert_eq!(s("curl http://a.b/c //echo file://x/y"), ["curl http://a.b/c", "echo file://x/y"]);
-    assert_eq!(s("ipconfig//all"), ["ipconfig//all"]);
-    // tek "/" anahtarlar, -/-- bayrakları dokunulmaz
-    assert_eq!(s("dir /s /b"), ["dir /s /b"]);
-    assert_eq!(s("cargo build --release -j 4 //git status -s"), ["cargo build --release -j 4", "git status -s"]);
-    // sondaki / baştaki "//", çok boşluk, boş komutlar
-    assert_eq!(s("ipconfig //"), ["ipconfig"]);
-    assert_eq!(s("ipconfig   //   //  dir   "), ["ipconfig", "dir"]);
-    assert_eq!(s("//dir"), ["dir"]);
-    assert_eq!(s("a\t//b"), ["a", "b"]);
-    assert_eq!(s(""), Vec::<String>::new());
-    assert_eq!(s("  //  "), Vec::<String>::new());
+fn command_parsing() {
+    let p = |x: &str| parse_command_windows(x);
+    let w = |v: &[&[&str]]| v.iter().map(|w| w.iter().map(|c| c.to_string()).collect::<Vec<_>>()).collect::<Vec<_>>();
+    // tek komut; "/" anahtarları, "--" bayrakları
+    assert_eq!(p(">ipconfig /all"), w(&[&["ipconfig /all"]]));
+    assert_eq!(p(">cargo build --release -j 4"), w(&[&["cargo build --release -j 4"]]));
+    // zincir: tek ">" aynı pencerede sonraki komut
+    assert_eq!(p(">git pull >cargo build --release"), w(&[&["git pull", "cargo build --release"]]));
+    // ">>" yeni pencere
+    assert_eq!(p(">git pull >cargo build --release >>explorer ."), w(&[&["git pull", "cargo build --release"], &["explorer ."]]));
+    assert_eq!(p(">a >>b >c >>d"), w(&[&["a"], &["b", "c"], &["d"]]));
+    // baştaki ">>": ilk pencere boş, atılır
+    assert_eq!(p(">>explorer ."), w(&[&["explorer ."]]));
+    assert_eq!(p("  >> dir >echo x"), w(&[&["dir", "echo x"]]));
+    // kaçış: "\>" yönlendirme, "\>>" ekleme
+    assert_eq!(p(r">dir \>liste.txt"), w(&[&["dir >liste.txt"]]));
+    assert_eq!(p(r">dir \> liste.txt >type liste.txt"), w(&[&["dir > liste.txt", "type liste.txt"]]));
+    assert_eq!(p(r">echo x \>>log.txt >>notepad log.txt"), w(&[&["echo x >>log.txt"], &["notepad log.txt"]]));
+    // diğer ters bölüler (yollar) dokunulmaz
+    assert_eq!(p(r">copy target\release\p.exe C:\bin"), w(&[&[r"copy target\release\p.exe C:\bin"]]));
+    // URL'ler bütün kalır
+    assert_eq!(p(">curl http://a.b/c?x=1 >git clone https://github.com/u/p"), w(&[&["curl http://a.b/c?x=1", "git clone https://github.com/u/p"]]));
+    // boş parçalar, boşluklar
+    assert_eq!(p(">"), Vec::<Vec<String>>::new());
+    assert_eq!(p(">>"), Vec::<Vec<String>>::new());
+    assert_eq!(p(">  >  >>  >> "), Vec::<Vec<String>>::new());
+    assert_eq!(p(">ipconfig >"), w(&[&["ipconfig"]]));
+    assert_eq!(p(">  a  >   > b  >>  >> c "), w(&[&["a", "b"], &["c"]]));
+    assert_eq!(p(">a\t>b"), w(&[&["a", "b"]]));
     // Türkçe karakterler
-    assert_eq!(s("echo çalış //echo şimdi"), ["echo çalış", "echo şimdi"]);
+    assert_eq!(p(">echo çalış >>echo şimdi"), w(&[&["echo çalış"], &["echo şimdi"]]));
+    // kart yüksekliği
+    assert_eq!(cmd_cards_height(&[1]), cmd_card_height(1));
+    assert!(cmd_cards_height(&[2, 1]) > cmd_card_height(2));
 }
 
-scenario!(slash_command_chain_card, slash_command_chain_card_child, |h| {
-    h.frame(vec![Event::Text(r"/git clone https://github.com/u/p //cd p //cargo build --release //copy target\release\p.exe C:\bin".into())]);
+scenario!(command_windows_card, command_windows_card_child, |h| {
+    h.frame(vec![Event::Text(">git pull >cargo build --release >>explorer .".into())]);
     h.frame(vec![]);
     assert!(h.app.is_cmd());
-    assert_eq!(h.app.cmd_list().len(), 4);
-    assert!(h.app.visible_rows() > 2, "kart çok komutta büyür");
+    assert_eq!(h.app.cmd_windows().len(), 2);
+    assert_eq!(h.app.cmd_list(), ["git pull", "cargo build --release", "explorer ."]);
+    assert!(h.app.visible_rows() > 2, "kart pencerelerle büyür");
+    let t = shape_texts(&h.frame(vec![]));
+    for s0 in ["Pencere 1", "Pencere 2", "2 komut · sırayla, biri başarısız olursa durur", "1 komut", "git pull", "cargo build --release", "explorer .", "her pencereyi ayrı terminalde çalıştır (açık kalır)"] {
+        assert!(t.iter().any(|s| s == s0), "{s0}: {t:?}");
+    }
+    assert!(t.iter().filter(|s| *s == "1.").count() == 2 && t.iter().any(|s| s == "2."), "numaralar pencere başına: {t:?}");
+    // tek pencere, çok komut: eski numaralı kart
+    h.app.query = r">git clone https://github.com/u/p >cd p >cargo build --release >copy target\release\p.exe C:\bin".into();
+    h.frame(vec![]);
     let t = shape_texts(&h.frame(vec![]));
     assert!(t.iter().any(|s| s == "4 komut · sırayla çalışır, biri başarısız olursa durur"), "{t:?}");
-    for (n, c) in [("1.", "git clone https://github.com/u/p"), ("2.", "cd p"), ("3.", "cargo build --release"), ("4.", r"copy target\release\p.exe C:\bin")] {
-        assert!(t.iter().any(|s| s == n) && t.iter().any(|s| s == c), "numaralı satır {n} {c}: {t:?}");
-    }
-    // tek komut + sondaki "//": eski kart
-    h.app.query = "/ipconfig /all //".into();
+    assert!(!t.iter().any(|s| s.starts_with("Pencere")), "{t:?}");
+    // tek komut + sondaki ">": tek satırlık kart
+    h.app.query = ">ipconfig /all >".into();
     h.frame(vec![]);
     assert_eq!(h.app.cmd_list(), ["ipconfig /all"]);
     assert_eq!(h.app.visible_rows(), 2);
     let t = shape_texts(&h.frame(vec![]));
     assert!(t.iter().any(|s| s == "ipconfig /all"), "{t:?}");
+});
+
+scenario!(open_path_from_explorer, open_path_from_explorer_child, |h| {
+    let d = h.dir("Liste");
+    h.app.enter_browse(&d);
+    h.wait("liste", |a| a.items.len() == 6 && !a.waiting);
+    let files: Vec<String> = h.app.items.iter().filter(|i| !i.is_dir).map(|i| i.path.clone()).collect();
+    let target = files.last().cloned().expect("dosya");
+    // başka bir yerdeyken (ayarlar açık, arama metni var) istek gelir: klasör
+    h.app.leave_browse();
+    h.frame(vec![Event::Text("rapor".into())]);
+    h.key(Key::S, ctrl());
+    assert_eq!(h.app.mode, Mode::Settings);
+    crate::platform::request_open(d.clone());
+    h.frame(vec![]);
+    assert_eq!(h.app.mode, Mode::Search);
+    assert_eq!(h.app.browse.as_deref(), Some(d.as_str()), "klasörün içine girer");
+    assert!(h.app.query.is_empty());
+    h.wait("liste", |a| a.items.len() == 6 && !a.waiting);
+    // dosya: klasörü açılır, dosya seçili
+    h.app.leave_browse();
+    crate::platform::request_open(target.clone());
+    h.frame(vec![]);
+    h.wait("liste", |a| a.items.len() == 6 && !a.waiting);
+    assert_eq!(h.app.browse.as_deref(), Some(d.as_str()), "dosyanın klasörü açılır");
+    assert_eq!(h.app.selected().map(|i| i.path.clone()), Some(target.clone()), "dosya seçili");
+    // olmayan yol: uyarı, yer değişmez
+    h.app.toast = None;
+    crate::platform::request_open(format!("{d}/yok-boyle-bir-sey"));
+    h.frame(vec![]);
+    assert_eq!(h.app.browse.as_deref(), Some(d.as_str()));
+    assert!(h.app.toast.as_ref().is_some_and(|t| t.0.starts_with("Bulunamadı")), "{:?}", h.app.toast);
+    assert!(crate::platform::take_open().is_none(), "istek bir kez işlenir");
+});
+
+scenario!(explorer_menu_setting, explorer_menu_setting_child, |h| {
+    assert!(!h.app.config.explorer_menu, "varsayılan kapalı");
+    h.key(Key::S, ctrl());
+    let t = shape_texts(&h.frame(vec![]));
+    assert!(t.iter().any(|s| s == "Explorer sağ tık menüsü"), "ayar satırı: {t:?}");
+    for _ in 0..4 {
+        h.key(Key::ArrowDown, Modifiers::NONE);
+    }
+    assert_eq!(h.app.settings_sel, 4);
+    h.key(Key::Enter, Modifiers::NONE);
+    assert!(h.app.config.explorer_menu && crate::config::Config::load().0.explorer_menu, "açılır ve kaydedilir");
+    let t = shape_texts(&h.frame(vec![]));
+    assert!(t.iter().any(|s| s == "Açık"), "{t:?}");
+    h.key(Key::Enter, Modifiers::NONE);
+    assert!(!h.app.config.explorer_menu && !crate::config::Config::load().0.explorer_menu, "kapanır ve kaydedilir");
+    // aşağı ok sarar: 5 satır
+    h.key(Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(h.app.settings_sel, 0);
+});
+
+fn has_start_drag(out: &egui::FullOutput) -> bool {
+    out.viewport_output.values().any(|v| v.commands.iter().any(|c| matches!(c, egui::ViewportCommand::StartDrag)))
+}
+
+fn drag_from(h: &mut H, from: egui::Pos2) -> bool {
+    let b = |pressed| Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let mut started = false;
+    h.frame(vec![Event::PointerMoved(from)]);
+    started |= has_start_drag(&h.frame(vec![b(true)]));
+    for k in 1..=4 {
+        started |= has_start_drag(&h.frame(vec![Event::PointerMoved(from + vec2(6.0 * k as f32, 3.0 * k as f32))]));
+    }
+    started |= has_start_drag(&h.frame(vec![Event::PointerButton { pos: from + vec2(24.0, 12.0), button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]));
+    started
+}
+
+// Kilitliyken büyüteç simgesinden tutup sürükleme yerel pencere taşımayı başlatır; kilitsizken başlatmaz.
+scenario!(locked_drag_handle, locked_drag_handle_child, |h| {
+    let icon = pos2(26.0, SEARCH_H / 2.0);
+    assert!(!h.app.locked);
+    assert!(!drag_from(h, icon), "kilitsizken simge sürüklenemez");
+    h.key(Key::L, ctrl());
+    assert!(h.app.locked && crate::platform::is_locked(), "Ctrl+L kilitler ve platforma bildirir");
+    h.frame(vec![Event::PointerMoved(icon)]);
+    let out = h.frame(vec![]);
+    assert!(out.platform_output.cursor_icon == egui::CursorIcon::Move, "kilitliyken simge üstünde taşı imleci: {:?}", out.platform_output.cursor_icon);
+    assert!(drag_from(h, icon), "kilitliyken simgeden sürükleme StartDrag gönderir");
+    // arama kutusundan sürüklemek pencereyi taşımaz (metin seçimi)
+    let field = pos2(300.0, SEARCH_H / 2.0);
+    assert!(!drag_from(h, field), "arama kutusu sürüklenince pencere taşınmaz");
+    h.key(Key::L, ctrl());
+    assert!(!h.app.locked && !crate::platform::is_locked(), "Ctrl+L kilidi açar");
+    assert!(!drag_from(h, icon), "kilit açılınca yeniden sürüklenemez");
+});
+
+// Program her başladığında kilitsiz başlar (kilit kaydedilmez).
+scenario!(starts_unlocked, starts_unlocked_child, |h| {
+    assert!(!h.app.locked, "açılışta App.locked = false");
+    assert!(!crate::platform::is_locked(), "açılışta platform kilit bayrağı kapalı");
+    h.key(Key::L, ctrl());
+    assert!(h.app.locked);
+    h.app.config.save();
+    let (cfg, _) = crate::config::Config::load();
+    let fresh = App::new(false, cfg);
+    assert!(!fresh.locked, "yeniden başlatma (yeni App) kilitsiz");
+});
+
+fn row_pos(h: &H, vi: usize) -> egui::Pos2 {
+    let strip = if h.app.has_strip() { STRIP_H } else { 0.0 };
+    let top = SEARCH_H + 1.0 + strip;
+    pos2(300.0, top + LIST_PAD_T + vi as f32 * ROW_H + ROW_H / 2.0)
+}
+
+fn click_row(h: &mut H, vi: usize, modifiers: Modifiers) {
+    let p = row_pos(h, vi);
+    let b = |pressed| Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers };
+    h.frame(vec![Event::PointerMoved(p), Event::ModifiersChanged(modifiers)]);
+    h.frame(vec![b(true)]);
+    h.frame(vec![b(false)]);
+    h.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+}
+
+fn type_text(h: &mut H, t: &str) {
+    h.frame(vec![Event::Text(t.to_string())]);
+}
+
+// Tık seçer; seçili satıra (süre sınırı olmadan) bir tık daha açar; çift tık bir kez açar; başka satıra tık yalnızca seçer.
+scenario!(click_again_opens, click_again_opens_child, |h| {
+    type_text(h, "e");
+    h.wait("arama", |a| a.items.len() >= 3);
+    let names = h.names();
+    // klavyeyle seçili satır (0): tık açar (odak o öğede) — karar: evet açar
+    let first = h.app.items[0].clone();
+    click_row(h, 0, Modifiers::NONE);
+    if first.is_dir {
+        assert_eq!(h.app.browse.as_deref(), Some(first.path.as_str()), "odaklı satıra tık açar: {names:?}");
+    }
+    h.key(Key::Escape, Modifiers::NONE);
+    h.key(Key::Escape, Modifiers::NONE);
+    type_text(h, "e");
+    h.wait("arama", |a| a.browse.is_none() && a.items.len() >= 3);
+
+    // seçili olmayan bir klasör satırı
+    let names = h.names();
+    let k = (1..h.app.items.len()).find(|&k| h.app.items[k].is_dir).expect("klasör");
+    let target = h.app.items[k].path.clone();
+    // başka satıra tık: yalnızca seçer
+    click_row(h, k, Modifiers::NONE);
+    assert!(h.app.browse.is_none(), "seçili olmayan satıra tık yalnızca seçer: {names:?}");
+    assert_eq!(h.app.sel, k);
+    // seçili satıra, süre sınırı olmadan, bir tık daha: açar
+    for _ in 0..30 {
+        h.frame(vec![]);
+    }
+    click_row(h, k, Modifiers::NONE);
+    assert_eq!(h.app.browse.as_deref(), Some(target.as_str()), "seçili satıra ikinci tık açar");
+});
+
+// Çift tık: seçili olmayan satırda bir kez açar; üçlü tık ikinci kez açmaz.
+scenario!(double_click_opens_once, double_click_opens_once_child, |h| {
+    type_text(h, "e");
+    h.wait("arama", |a| a.items.len() >= 3);
+    let names = h.names();
+    let k = (1..h.app.items.len()).find(|&k| h.app.items[k].is_dir).expect("klasör");
+    let target = h.app.items[k].path.clone();
+    click_row(h, k, Modifiers::NONE); // çift tıkın 1. yarısı: seçer
+    assert!(h.app.browse.is_none(), "{names:?}");
+    assert_eq!(h.app.sel, k);
+    click_row(h, k, Modifiers::NONE); // 2. yarısı: açar
+    assert_eq!(h.app.browse.as_deref(), Some(target.as_str()), "çift tık açar");
+    h.wait("içerik", |a| !a.items.is_empty());
+    let inside = h.app.items[0].path.clone();
+    click_row(h, 0, Modifiers::NONE); // 3. tık (üçlü): yeni listenin seçili ilk satırı açılmamalı
+    assert_eq!(h.app.browse.as_deref(), Some(target.as_str()), "üçlü tık ikinci kez açmaz: {inside}");
 });

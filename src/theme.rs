@@ -17,6 +17,10 @@ pub const TEXT3: Color = rgb(0x6a, 0x70, 0x78);
 pub const DIM: Color = TEXT2;
 pub const KEY: Color = rgb(0xae, 0xb3, 0xbb);
 pub const META_SIZE: Color = rgb(0xb4, 0xb8, 0xc0);
+/// Pasif çubuk simgesi (arama büyütecini çizen renk).
+pub const ICON_IDLE: Color = rgb(0x8b, 0x91, 0x9a);
+/// Etkin (vurgulu zeminli) simge: kilitli kilit, süzgeç/mod çipi yazısı.
+pub const ICON_ACTIVE: Color = rgb(0xcf, 0xe4, 0xf7);
 pub const ACCENT: Color = rgb(0x7e, 0xb0, 0xe0);
 pub const MENU_KEY: Color = rgb(0x9c, 0xc6, 0xea);
 pub const MENU_BG: Color = rgb(0x22, 0x25, 0x2c);

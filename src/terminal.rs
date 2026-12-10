@@ -257,6 +257,36 @@ pub fn build_run(term: Term, custom: &str, dir: &str, cmds: &[String], env: &Env
     }
 }
 
+/// Birden çok pencere (">>"): her pencere için ayrı bir çalıştırma planı (komutları `build_run` ile).
+/// - Windows Terminal'de birden çok pencerede her biri `-w new` ile yeni pencerede açılır.
+/// - Hyper / Başka bir program dışarıdan komut almaz: terminal klasörde bir kez açılır, bütün
+///   pencerelerin komut zincirleri ("a && b") satır satır panoya kopyalanır (`copy`).
+pub fn build_windows(term: Term, custom: &str, dir: &str, wins: &[Vec<String>], env: &Env) -> Result<Vec<RunPlan>, String> {
+    let mut plans = Vec::new();
+    for w in wins {
+        match build_run(term, custom, dir, w, env) {
+            Ok(p) => plans.push(p),
+            Err(_) if w.iter().all(|c| c.trim().is_empty()) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if plans.is_empty() {
+        return Err(t!("Komut boş", "The command is empty").into());
+    }
+    if plans[0].copy {
+        let text = plans.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n");
+        let mut first = plans.swap_remove(0);
+        first.text = text;
+        return Ok(vec![first]);
+    }
+    if term == Term::WindowsTerminal && plans.len() > 1 {
+        for p in &mut plans {
+            p.launch.args.splice(0..0, ["-w".into(), "new".into()]);
+        }
+    }
+    Ok(plans)
+}
+
 /// PowerShell betiği: komutlar sırayla; her birinden sonra $? ve $LASTEXITCODE denetlenir, hata
 /// olursa kırmızı bir satır yazılır ve betik durur (pencere -NoExit ile açık kalır).
 pub fn ps_chain_script(cmds: &[String]) -> String {
@@ -530,6 +560,50 @@ mod tests {
         // boş öğeler atılır
         let c2 = build_run(Term::Cmd, "", dir, &["ipconfig /all".to_string(), "  ".to_string(), "dir".to_string()], &e).unwrap();
         assert_eq!(c2.text, "ipconfig /all && dir");
+        let _ = std::fs::remove_dir_all(r);
+    }
+
+    #[test]
+    fn command_windows() {
+        let (e, r) = fake_env(true, true);
+        let dir = "C:\\Projeler";
+        let v = |x: &[&str]| x.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+        let wins = vec![v(&["git pull", "cargo build --release"]), v(&["explorer ."])];
+        // CMD: pencere başına ayrı konsol, kendi zinciri
+        let c = build_windows(Term::Cmd, "", dir, &wins, &e).unwrap();
+        assert_eq!(c.len(), 2);
+        assert_eq!(c[0].launch.raw, Some(OsString::from("/S /K \"git pull && cargo build --release\"")));
+        assert_eq!(c[1].launch.raw, Some(OsString::from("/S /K \"explorer .\"")));
+        assert!(c.iter().all(|p| p.launch.new_console && !p.copy && p.launch.cwd.as_path() == std::path::Path::new(dir)));
+        // PowerShell: ilk pencere betik (durur), ikinci tek komut
+        let ps = build_windows(Term::PowerShell, "", dir, &wins, &e).unwrap();
+        assert_eq!(ps[0].launch.args.last(), Some(&OsString::from(ps_encoded(&ps_chain_script(&wins[0])))));
+        assert_eq!(ps[1].launch.args.last(), Some(&OsString::from(ps_encoded("explorer ."))));
+        // Windows Terminal: birden çok pencerede "-w new"; tek pencerede eskisi gibi
+        let wt = build_windows(Term::WindowsTerminal, "", dir, &wins, &e).unwrap();
+        for p in &wt {
+            assert_eq!(&p.launch.args[..4], &[OsString::from("-w"), OsString::from("new"), OsString::from("-d"), OsString::from(dir)]);
+        }
+        assert_eq!(wt[0].launch.raw, Some(OsString::from("git pull && cargo build --release")));
+        let wt1 = build_windows(Term::WindowsTerminal, "", dir, &wins[..1], &e).unwrap();
+        assert_eq!(wt1[0].launch.args[0], OsString::from("-d"));
+        // yönlendirme olduğu gibi gider
+        let rd = build_windows(Term::Cmd, "", dir, &[v(&["dir >liste.txt", "type liste.txt"])], &e).unwrap();
+        assert_eq!(rd[0].launch.raw, Some(OsString::from("/S /K \"dir >liste.txt && type liste.txt\"")));
+        // Hyper: tek terminal, bütün pencereler satır satır panoya
+        let hy = build_windows(Term::Hyper, "", dir, &wins, &e).unwrap();
+        assert_eq!(hy.len(), 1);
+        assert!(hy[0].copy);
+        assert_eq!(hy[0].text, "git pull && cargo build --release\nexplorer .");
+        assert_eq!(hy[0].launch.args, vec![OsString::from(dir)]);
+        let cu = build_windows(Term::Custom, "C:\\Tools\\term.exe", dir, &wins, &e).unwrap();
+        assert_eq!(cu.len(), 1);
+        assert!(cu[0].copy && cu[0].text.contains('\n'));
+        // boş pencereler atılır; hepsi boşsa hata
+        let b = build_windows(Term::Cmd, "", dir, &[v(&["  "]), v(&["dir"])], &e).unwrap();
+        assert_eq!(b.len(), 1);
+        assert!(build_windows(Term::Cmd, "", dir, &[], &e).is_err());
+        assert!(build_windows(Term::Cmd, "", dir, &[v(&[" "])], &e).is_err());
         let _ = std::fs::remove_dir_all(r);
     }
 

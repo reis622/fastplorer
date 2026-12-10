@@ -31,7 +31,7 @@ pub const LIST_PAD_B: f32 = 2.0;
 pub const FOOTER_H: f32 = 34.0;
 pub const MAX_ROWS: usize = 8;
 /// Ayarlar satırları: kısayol, Windows açılışında başlat, terminal.
-pub const SETTINGS_ROWS: usize = 4;
+pub const SETTINGS_ROWS: usize = 5;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Act {
@@ -40,6 +40,8 @@ pub enum Act {
     CycleMode,
     /// Arama modu geri: İsim → Komut → İçerik → Uzantı → İsim (Shift+F1 / mod çipine sağ tık).
     CycleModeBack,
+    /// Kilit aç/kapa (Ctrl+L / alt çubuktaki kilit): kilitliyken pencere kendiliğinden gizlenmez.
+    ToggleLock,
     /// Geri Dönüşüm Kutusu: seçili öğeyi özgün yerine geri yükle.
     Restore,
     /// Geri Dönüşüm Kutusu: öğenin özgün klasörünü aç.
@@ -186,29 +188,72 @@ pub fn parse_sort(q: &str) -> (&str, Option<(u8, bool)>) {
     (t[..start].trim_end(), Some((k, default_desc != rev)))
 }
 
-/// "/" komut metnini komutlara böl: boşluktan sonra (ya da en başta) gelen "//" yeni komut başlatır.
-/// Boşluksuz "//" (https://, file://) ve tek "/" (ipconfig /all) komutun parçasıdır. Komutlar
-/// kırpılır, boş olanlar atılır (sondaki "//" gibi).
-pub fn split_commands(s: &str) -> Vec<String> {
-    let b = s.as_bytes();
-    let mut out = Vec::new();
-    let (mut start, mut i) = (0usize, 0usize);
-    while i + 1 < b.len() {
-        if b[i] == b'/' && b[i + 1] == b'/' && (i == 0 || b[i - 1].is_ascii_whitespace()) {
-            out.push(&s[start..i]);
-            i += 2;
-            start = i;
-            continue;
+/// ">" komut metnini pencerelere ve komutlara böl.
+/// - Tek ">" aynı pencerede yeni bir komut başlatır (zincir: biri başarısız olursa durur).
+/// - ">>" yeni bir terminal penceresi başlatır; ardından gelen komutlar o pencerenin zinciridir.
+/// - "\>" terminale giden gerçek yönlendirmedir ("dir \>liste.txt" → "dir >liste.txt"); "\>>" ise ">>" (ekle).
+/// - "/" anahtarları, "--" bayrakları, URL'ler ve diğer ters bölüler olduğu gibi kalır.
+///
+/// Komutlar kırpılır; boş komutlar ve komutsuz pencereler atılır.
+pub fn parse_command_windows(s: &str) -> Vec<Vec<String>> {
+    let c: Vec<char> = s.chars().collect();
+    let mut wins: Vec<Vec<String>> = vec![Vec::new()];
+    let mut cur = String::new();
+    let flush = |wins: &mut Vec<Vec<String>>, cur: &mut String| {
+        let t = cur.trim();
+        if !t.is_empty() {
+            wins.last_mut().unwrap().push(t.to_string());
         }
-        i += 1;
+        cur.clear();
+    };
+    let mut i = 0;
+    while i < c.len() {
+        match c[i] {
+            '\\' if c.get(i + 1) == Some(&'>') => {
+                cur.push('>');
+                i += 2;
+                if c.get(i) == Some(&'>') {
+                    cur.push('>');
+                    i += 1;
+                }
+            }
+            '>' if c.get(i + 1) == Some(&'>') => {
+                flush(&mut wins, &mut cur);
+                wins.push(Vec::new());
+                i += 2;
+            }
+            '>' => {
+                flush(&mut wins, &mut cur);
+                i += 1;
+            }
+            ch => {
+                cur.push(ch);
+                i += 1;
+            }
+        }
     }
-    out.push(&s[start..]);
-    out.into_iter().map(str::trim).filter(|c| !c.is_empty()).map(String::from).collect()
+    flush(&mut wins, &mut cur);
+    wins.retain(|w| !w.is_empty());
+    wins
 }
 
 /// Komut kartının yüksekliği (komut sayısına göre).
 pub fn cmd_card_height(n: usize) -> f32 {
     if n <= 1 { 92.0 } else { 100.0 + n as f32 * 20.0 }
+}
+
+/// Birden çok pencere: pencere başına kartın yüksekliği (başlık + numaralı komutlar).
+pub fn cmd_window_card_height(n: usize) -> f32 {
+    44.0 + n as f32 * 20.0
+}
+
+/// Komut kartlarının toplam yüksekliği (pencere başına komut sayıları).
+pub fn cmd_cards_height(wins: &[usize]) -> f32 {
+    match wins {
+        [] => 0.0,
+        [n] => cmd_card_height(*n),
+        _ => wins.iter().map(|&n| cmd_window_card_height(n) + 8.0).sum::<f32>() + 46.0,
+    }
 }
 
 /// Ctrl+1/2/3: sorguya belirteç ekle ya da değiştir; aynı alan yeniden seçilince "-" eklenir/kalkar.
@@ -441,7 +486,7 @@ pub struct App {
     hide_epoch_seen: u64,
     /// Uzantı süzgeci (noktasız, katlanmış), arama çubuğundaki "pdf ✕" çipi.
     pub ext: Option<String>,
-    /// İçerik araması açık (">" önekiyle de olur).
+    /// İçerik araması açık.
     pub content: bool,
     /// Klasör boyutları (arka planda, ":si" sıralamasında).
     pub dirs: crate::dirsize::DirSizes,
@@ -460,6 +505,19 @@ pub struct App {
     hide_frames: u8,
     /// Tab menüsünde Shift'in önceki karedeki durumu (basılma anını yakalamak için).
     menu_shift_prev: bool,
+    /// Kilit/sabitle (Ctrl+L / alt çubuktaki kilit). Kalıcı değil: oturum içi.
+    pub locked: bool,
+    /// Açılıştaki denetim Explorer sağ tık menüsünü bu exe'ye güncelledi (Ayarlar'da küçük not).
+    pub menu_healed: bool,
+    /// Bin klasörüne yeni kurulduysa o yol (Ayarlar'da bir kez gösterilir).
+    pub bin_installed: Option<String>,
+    /// Son düz tık seçili satırı açtıysa: o tıkın çift tıkın ikinci yarısı tekrar açmasın.
+    pub click_opened: bool,
+}
+
+/// Satır kimliği: yol + içerik eşleşmesi satırı (aynı dosyanın farklı satırları ayrı öğeler).
+pub fn item_key(it: &search::Item) -> (String, Option<usize>) {
+    (it.path.clone(), it.line.as_ref().map(|l| l.0))
 }
 
 /// "Bin'den kaldırılsın mı?" penceresi: Kaldır seçili gelir (Enter onaylar, ←/→ değiştirir, Esc vazgeçer).
@@ -627,6 +685,10 @@ impl App {
             got_focus: false,
             hide_frames: if start_hidden { 3 } else { 0 },
             menu_shift_prev: false,
+            locked: false,
+            click_opened: false,
+            menu_healed: false,
+            bin_installed: crate::install::take_installed_note(),
         };
         app.research();
         app
@@ -695,23 +757,27 @@ impl App {
             return None;
         }
         let q = self.search_text();
-        if let Some(rest) = q.strip_prefix('>') {
-            return Some(rest.trim().to_string());
-        }
         self.content.then(|| q.trim().to_string())
     }
 
-    /// "/" ile başlayan arama metni komuttur: "/ipconfig" → "ipconfig".
+    /// İlk boşluk olmayan karakteri ">" olan arama metni komuttur (metnin tamamı, ">" dahil).
     pub fn cmd_line(&self) -> Option<&str> {
         if self.mode != Mode::Search {
             return None;
         }
-        self.query.trim_start().strip_prefix('/').map(str::trim)
+        let q = self.query.trim();
+        q.starts_with('>').then_some(q)
     }
 
-    /// "/" metnindeki komutlar ("//" ile ayrılmış).
+    /// Komut pencereleri (">>" ile ayrılmış), her birinde sırayla çalışacak komutlar (">" ile ayrılmış).
+    pub fn cmd_windows(&self) -> Vec<Vec<String>> {
+        self.cmd_line().map(parse_command_windows).unwrap_or_default()
+    }
+
+    /// Bütün komutlar (pencereler sırayla).
+    #[cfg(test)]
     pub fn cmd_list(&self) -> Vec<String> {
-        self.cmd_line().map(split_commands).unwrap_or_default()
+        self.cmd_windows().into_iter().flatten().collect()
     }
 
     pub fn is_cmd(&self) -> bool {
@@ -748,8 +814,8 @@ impl App {
         }
         if self.is_cmd() {
             // Komut kartı için yer (birden çok komutta satır sayısına göre)
-            let n = self.cmd_list().len();
-            return if n <= 1 { 2 } else { (((cmd_card_height(n) + 12.0) / ROW_H).ceil() as usize).min(MAX_ROWS) };
+            let wins: Vec<usize> = self.cmd_windows().iter().map(Vec::len).collect();
+            return if wins.len() <= 1 && wins.first().is_none_or(|&n| n <= 1) { 2 } else { (((cmd_cards_height(&wins) + 12.0) / ROW_H).ceil() as usize).min(MAX_ROWS) };
         }
         let mut n = self.items.len().clamp(1, MAX_ROWS);
         if self.preview_open || self.confirm.is_some() {
@@ -780,7 +846,7 @@ impl App {
             Mode::Search => {}
         }
         if self.is_cmd() {
-            // "/komut": arama yapılmaz; yazılan komut Enter ile terminalde çalışır
+            // ">komut": arama yapılmaz; yazılan komut Enter ile terminalde çalışır
             self.gen_ += 1;
             self.latest.store(self.gen_, Ordering::SeqCst);
             self.items.clear();
@@ -1252,7 +1318,7 @@ impl App {
                 if let Err(e) = platform::open_recycle_bin_in_explorer() {
                     self.toast(tf!("Gezgin açılamadı: {e}", "Could not open Explorer: {e}"), false);
                 } else {
-                    platform::hide(ctx);
+                    self.auto_hide(ctx);
                 }
             }
             Act::Refresh => {
@@ -1280,7 +1346,30 @@ impl App {
             Act::OpenAll => self.open_all(ctx),
             Act::Note => self.start_note(),
             Act::Terminal => self.open_terminal(),
+            Act::ToggleLock => {
+                self.locked = !self.locked;
+                platform::set_locked(self.locked);
+                // kilit açılınca hemen gizlenmesin
+                self.shown_at = Instant::now();
+                self.toast(
+                    if self.locked {
+                        t!("Kilitli: pencere kendiliğinden gizlenmez (Ctrl+L ile açılır)", "Locked: window won't hide automatically (Ctrl+L to unlock)")
+                    } else {
+                        t!("Kilit açık: önceki gizlenme davranışı", "Unlocked: previous hide behaviour")
+                    },
+                    true,
+                );
+            }
         }
+    }
+
+    /// Kendiliğinden gizleme (bir şey açtıktan sonra, panel dışına tık). Kilitliyken hiçbir şey yapmaz.
+    /// Kullanıcının bilerek gizlemesi (Esc, F9, tepsi) doğrudan `platform::hide` kullanır.
+    pub fn auto_hide(&self, ctx: &Context) {
+        if self.locked {
+            return;
+        }
+        platform::hide(ctx);
     }
 
     /// Çoklu seçimde işaretlenenleri aç (en fazla 20; klasörler Gezgin'de açılır).
@@ -1316,7 +1405,7 @@ impl App {
         match err {
             None => {
                 self.toast(tf!("{} öğe açıldı", "{} items opened", ts.len()), true);
-                platform::hide(ctx);
+                self.auto_hide(ctx);
             }
             Some(e) => self.toast(tf!("Bazı öğeler açılamadı: {e}", "Some items could not be opened: {e}"), false),
         }
@@ -1493,6 +1582,61 @@ impl App {
         platform::set_hotkey(h);
     }
 
+    /// Explorer'dan gelen yol: klasörse içine girilir; dosyaysa klasörü açılır ve dosya seçilir.
+    pub fn open_path(&mut self, p: &str) {
+        let path = std::path::Path::new(p);
+        let (dir, select) = if path.is_dir() {
+            (p.to_string(), None)
+        } else if let Some(parent) = path.parent().filter(|d| path.exists() && d.is_dir()) {
+            (parent.to_string_lossy().to_string(), Some(p.to_string()))
+        } else {
+            self.toast(tf!("Bulunamadı: {p}", "Not found: {p}"), false);
+            return;
+        };
+        self.menu = None;
+        self.confirm = None;
+        self.edit = None;
+        self.multi = false;
+        self.preview_open = false;
+        if matches!(self.mode, Mode::Note { .. }) {
+            self.note_draft = std::mem::take(&mut self.note_text);
+        }
+        if self.mode != Mode::Search {
+            self.cancel_record();
+            self.mode = Mode::Search;
+        }
+        self.saved = None;
+        self.ext = None;
+        self.content = false;
+        self.reselect = select;
+        self.enter_browse(&dir);
+        self.focus_query = true;
+    }
+
+    /// Ayarlar: Explorer sağ tık menüsünü ekle/kaldır.
+    pub fn toggle_explorer_menu(&mut self) {
+        let on = !self.config.explorer_menu;
+        if platform::set_explorer_menu(on) {
+            self.config.explorer_menu = on;
+            self.config.save();
+            self.toast(
+                if on {
+                    t!("Explorer sağ tık menüsüne \"Fastplorer ile aç\" eklendi", "Added \"Open in Fastplorer\" to the Explorer right-click menu")
+                } else {
+                    t!("Explorer sağ tık menüsünden kaldırıldı", "Removed from the Explorer right-click menu")
+                },
+                true,
+            );
+        } else {
+            if !on {
+                // kaldırma yarım kaldıysa da ayar kapalı sayılır (bir sonraki denemede yine silinir)
+                self.config.explorer_menu = false;
+                self.config.save();
+            }
+            self.toast(t!("Explorer menü kaydı yazılamadı", "Could not write the Explorer menu entry"), false);
+        }
+    }
+
     pub fn toggle_autostart(&mut self) {
         let on = !self.config.autostart;
         if platform::set_autostart(on, true) {
@@ -1556,7 +1700,7 @@ impl App {
             }
             // silinmiş öğeyi olduğu yerde aç (klasörler Gezgin'de); kutudan çıkarılmaz
             match ops::open(&it.path) {
-                Ok(()) => platform::hide(ctx),
+                Ok(()) => self.auto_hide(ctx),
                 Err(e) => self.toast(e, false),
             }
             return;
@@ -1569,7 +1713,7 @@ impl App {
                         self.state.add_dest(&par);
                         self.state.save();
                     }
-                    platform::hide(ctx)
+                    self.auto_hide(ctx)
                 }
                 Err(e) => self.toast(tf!("Gezgin açılamadı: {e}", "Could not open Explorer: {e}"), false),
             }
@@ -1593,7 +1737,7 @@ impl App {
                                 self.state.add_dest(&it.path);
                             }
                             self.state.save();
-                            platform::hide(ctx);
+                            self.auto_hide(ctx);
                         }
                         Err(e) => self.toast(e, false),
                     }
@@ -2316,11 +2460,12 @@ impl App {
         self.browse.clone().or_else(|| std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(|h| h.to_string_lossy().to_string()))
     }
 
-    /// "/komut" + Enter: komutu Ayarlar'da seçili terminalde ayrı pencerede çalıştır (pencere açık kalır).
+    /// ">komut" + Enter: komutları Ayarlar'da seçili terminalde çalıştır. Her ">>" penceresi ayrı bir
+    /// terminal penceresidir (açık kalır); penceredeki komutlar sırayla çalışır, biri başarısız olursa durur.
     pub fn run_command(&mut self) {
-        let cmds = self.cmd_list();
-        if cmds.is_empty() {
-            self.toast(t!("Çalıştırılacak komutu yazın (ör. /ipconfig)", "Type a command to run (e.g. /ipconfig)"), false);
+        let wins = self.cmd_windows();
+        if wins.is_empty() {
+            self.toast(t!("Çalıştırılacak komutu '>' işaretinden sonra yazın (ör. >ipconfig)", "Type the command after '>' (e.g. >ipconfig)"), false);
             return;
         }
         let Some(dir) = self.cmd_dir().filter(|d| std::path::Path::new(d).is_dir()) else {
@@ -2329,23 +2474,38 @@ impl App {
         };
         let env = terminal::Env::current();
         let t = self.term_choice();
-        match terminal::build_run(t, &self.config.terminal_custom, &dir, &cmds, &env).and_then(|p| terminal::launch(&p.launch).map(|_| (p.copy, p.text))) {
-            Ok((copy, line)) => {
-                self.state.add_dest(&dir);
-                self.state.save();
-                if copy {
-                    let copied = ops::set_clipboard_text(&line);
-                    let name = self.term_label();
-                    if copied {
-                        self.toast(tf!("{name} açıldı · komut panoya kopyalandı: yapıştırıp Enter'a basın", "{name} opened · the command was copied: paste it and press Enter"), true);
-                    } else {
-                        self.toast(tf!("{name} açıldı · komut panoya kopyalanamadı", "{name} opened · could not copy the command"), false);
-                    }
-                } else {
-                    self.toast(tf!("Çalıştırıldı: {}", "Started: {}", line), true);
-                }
+        let plans = match terminal::build_windows(t, &self.config.terminal_custom, &dir, &wins, &env) {
+            Ok(p) => p,
+            Err(e) => {
+                self.toast(tf!("Komut çalıştırılamadı: {e}", "Could not run the command: {e}"), false);
+                return;
             }
-            Err(e) => self.toast(tf!("Komut çalıştırılamadı: {e}", "Could not run the command: {e}"), false),
+        };
+        for (opened, p) in plans.iter().enumerate() {
+            if let Err(e) = terminal::launch(&p.launch) {
+                let msg = if opened == 0 { tf!("Komut çalıştırılamadı: {e}", "Could not run the command: {e}") } else { tf!("{} pencere açıldı, sonrakiler açılamadı: {e}", "{} windows opened, the rest could not be opened: {e}", opened) };
+                self.toast(msg, false);
+                return;
+            }
+        }
+        self.state.add_dest(&dir);
+        self.state.save();
+        let Some(first) = plans.first() else { return };
+        if first.copy {
+            let copied = ops::set_clipboard_text(&first.text);
+            let name = self.term_label();
+            match (copied, wins.len()) {
+                (false, _) => self.toast(tf!("{name} açıldı · komut panoya kopyalanamadı", "{name} opened · could not copy the command"), false),
+                (true, 1) => self.toast(tf!("{name} açıldı · komut panoya kopyalandı: yapıştırıp Enter'a basın", "{name} opened · the command was copied: paste it and press Enter"), true),
+                (true, n) => self.toast(
+                    tf!("{name} komut alamıyor: tek pencere açıldı · {n} pencerenin komutları panoya kopyalandı (her biri ayrı satırda)", "{name} can't take commands: one window opened · the commands of all {n} windows were copied (one line each)"),
+                    true,
+                ),
+            }
+        } else if plans.len() == 1 {
+            self.toast(tf!("Çalıştırıldı: {}", "Started: {}", first.text), true);
+        } else {
+            self.toast(tf!("{} terminal penceresi açıldı", "{} terminal windows opened", plans.len()), true);
         }
     }
 
@@ -2360,9 +2520,6 @@ impl App {
                 self.content = true;
             }
             Mode::Search if self.content_query().is_some() => {
-                if self.query.starts_with('>') {
-                    self.query = self.query[1..].trim_start().to_string();
-                }
                 self.content = false;
                 self.ext = None;
             }
@@ -2394,9 +2551,6 @@ impl App {
             }
             Mode::Search if self.content_query().is_some() => {
                 // İçerik → Uzantı (uzantı yazma satırı)
-                if self.query.starts_with('>') {
-                    self.query = self.query[1..].trim_start().to_string();
-                }
                 self.content = false;
                 self.ext = None;
                 let prev = std::mem::take(&mut self.query);
@@ -2938,6 +3092,10 @@ impl App {
             if i.consume_key(Modifiers::COMMAND, Key::S) {
                 acts.push(Act::Settings);
             }
+            // Ctrl+L: kilit aç/kapa
+            if i.consume_key(Modifiers::COMMAND, Key::L) {
+                acts.push(Act::ToggleLock);
+            }
             if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::C) {
                 acts.push(Act::CopyPath);
             } else if i.consume_key(Modifiers::COMMAND, Key::C) {
@@ -3134,6 +3292,7 @@ impl App {
             0 => self.start_record(),
             1 => self.toggle_autostart(),
             3 => self.toggle_lang(),
+            4 => self.toggle_explorer_menu(),
             _ => self.cycle_terminal(1),
         }
     }
@@ -3144,6 +3303,10 @@ impl App {
         crate::i18n::set(l);
         self.config.lang = l.code().to_string();
         self.config.save();
+        if self.config.explorer_menu {
+            // menü yazısı yeni dilde
+            let _ = platform::set_explorer_menu(true);
+        }
         // dile bağlı listeler (ör. Geri Dönüşüm Kutusu öğesinin adı) yeniden kurulur
         self.research_keep();
         self.request_preview();
@@ -3201,9 +3364,6 @@ impl App {
                 self.research();
             }
             EscAction::ContentOff => {
-                if self.query.starts_with('>') {
-                    self.query = self.query[1..].trim_start().to_string();
-                }
                 self.content = false;
                 self.items.clear();
                 self.focus_query = true;
@@ -3230,6 +3390,11 @@ impl App {
         self.dirs.set_ctx(ctx);
         self.poll_dir_sizes();
         platform::heartbeat();
+        // kilitliyken sürüklenen pencerenin konumunu hatırla
+        platform::sync_drag(self.locked);
+        if platform::take_menu_healed() {
+            self.menu_healed = true;
+        }
         // ana pencere gizlendiyse (F9, odak kaybı, tepsi…) açık menü kapanır
         let ep = platform::hide_epoch();
         if ep != self.hide_epoch_seen {
@@ -3254,6 +3419,10 @@ impl App {
         }
         if platform::take_open_settings() {
             self.open_settings();
+        }
+        // Explorer sağ tık menüsü ("Fastplorer ile aç"): gösterme sıfırlamasından sonra işlenir
+        if let Some(p) = platform::take_open() {
+            self.open_path(&p);
         }
         if let Some(h) = self.hk_pending {
             match platform::hotkey_result() {
@@ -3286,6 +3455,7 @@ impl App {
             && self.shown_at.elapsed() > Duration::from_millis(400)
             && !self.recording
             && self.confirm.is_none()
+            && !self.locked
             && std::env::var_os("BUL_NOHIDE").is_none()
         {
             self.menu = None;
